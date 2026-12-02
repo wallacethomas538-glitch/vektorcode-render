@@ -266,16 +266,13 @@ function renderMemories(memories) {
     if (!list) return;
     const count = $('memory-count');
     if (count) count.textContent = memories.length ? `(${memories.length})` : '';
-    if (!memories.length) {
-        list.innerHTML = '<div class="muted">No memories saved yet.</div>';
-        return;
-    }
-    list.innerHTML = memories.map((m) =>
-        `<div class="memory-item"><span class="memory-kind">${esc(m.kind)}</span> ` +
-        `<span class="memory-key">${esc(m.key)}</span> — <span class="memory-value">${esc(m.value)}</span>` +
-        `<button class="memory-del" aria-label="Delete memory ${esc(m.key)}" onclick="deleteMemory('${esc(m.kind)}', '${esc(m.key)}')">×</button>` +
-        `</div>`
-    ).join('');
+    // Wallace (2026-12-02): saved memories stay stored and keep working,
+    // but the entries do not sit in the sidebar — once saved, they
+    // disappear from the side. The full list lives in the MEMORY FILE
+    // section below.
+    list.innerHTML = memories.length
+        ? `<div class="muted">${memories.length} memor${memories.length === 1 ? 'y' : 'ies'} stored — see MEMORY FILE below.</div>`
+        : '<div class="muted">No memories saved yet.</div>';
 }
 
 async function saveMemory() {
