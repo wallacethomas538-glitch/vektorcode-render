@@ -2434,6 +2434,25 @@ class Handler(BaseHTTPRequestHandler):
                 ap["approved"] = True
             receipt("shell_approved", {"approval_id": approval_id, "command": ap["command"][:500]}, True, True)
             self.send_json({"ok":True, "approval_id": approval_id, "command": ap["command"]}); return
+        if path == "/api/shell/deny":
+            # Deny one staged shell command: drop it so it can never run.
+            # Same gate as approve — authenticated caller only, checked
+            # before any state change. Wallace's Deny tap in the chat UI.
+            if not require_auth(self): self.send_json({"ok":False,"error":"Authentication required"}, 401); return
+            approval_id = data.get("approval_id", "")
+            if not isinstance(approval_id, str) or not approval_id:
+                self.send_json({"ok":False,"error":"approval_id is required"}, 400); return
+            with _SHELL_APPROVALS_LOCK:
+                ap = _SHELL_APPROVALS.get(approval_id)
+                if ap is None:
+                    self.send_json({"ok":False,"error":"Unknown approval_id"}, 404); return
+                if ap["used"]:
+                    self.send_json({"ok":False,"error":"Approval already used"}, 409); return
+                if time.time() > ap["expires"]:
+                    self.send_json({"ok":False,"error":"Approval expired"}, 410); return
+                del _SHELL_APPROVALS[approval_id]
+            receipt("shell_denied", {"approval_id": approval_id, "command": ap["command"][:500]}, True, False)
+            self.send_json({"ok":True, "approval_id": approval_id, "command": ap["command"]}); return
         if path == "/api/login":
             expected = os.environ.get("VEKTORCODE_TOOL_PASSWORD")
             if not expected and os.environ.get("RENDER"):
