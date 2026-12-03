@@ -79,6 +79,7 @@ async function refreshState() {
     await loadMemories();
     await loadMemoryFile();
     await loadInstructions();
+    await loadApprovals();
 }
 
 function renderModels() {
@@ -655,6 +656,82 @@ function addToolResults(toolsUsed) {
     }).join('');
     flow.appendChild(box);
     flow.scrollTop = flow.scrollHeight;
+}
+
+/* ---------- pending shell approvals (Wallace's Approve/Deny tap) ---------- */
+
+// The backend stages shell commands and waits for Wallace's tap. These
+// cards are that tap: Approve sends POST /api/shell/approve, then tells
+// the agent to run the staged command; Deny drops it for good. Command
+// text is model output — always escaped, buttons wired by listener,
+// never by string-built handlers.
+
+async function loadApprovals() {
+    const panel = $('approvals-panel');
+    if (!panel) return;
+    const res = await api('/api/shell/approvals');
+    if (!res || !Array.isArray(res.approvals)) { panel.innerHTML = ''; return; }
+    const pending = res.approvals.filter((a) => !a.used);
+    panel.innerHTML = '';
+    for (const ap of pending) {
+        const card = document.createElement('div');
+        card.className = 'approval-card';
+        const mins = Math.max(0, Math.round((ap.expires_in_s || 0) / 60));
+        const title = document.createElement('div');
+        title.className = 'approval-title';
+        title.textContent = ap.approved ? 'Approved — waiting to run' : 'Approval needed — VektorCode wants to run:';
+        const cmd = document.createElement('pre');
+        cmd.className = 'approval-command';
+        cmd.textContent = ap.command || '';
+        const meta = document.createElement('div');
+        meta.className = 'approval-meta';
+        meta.textContent = `Expires in about ${mins} min · single use · runs in the sandbox`;
+        card.appendChild(title);
+        card.appendChild(cmd);
+        card.appendChild(meta);
+        if (!ap.approved) {
+            const actions = document.createElement('div');
+            actions.className = 'approval-actions';
+            const approveBtn = document.createElement('button');
+            approveBtn.className = 'approval-approve';
+            approveBtn.textContent = 'Approve — run it';
+            approveBtn.addEventListener('click', () => approveShell(ap.approval_id, approveBtn, denyBtn));
+            const denyBtn = document.createElement('button');
+            denyBtn.className = 'approval-deny';
+            denyBtn.textContent = 'Deny';
+            denyBtn.addEventListener('click', () => denyShell(ap.approval_id, approveBtn, denyBtn));
+            actions.appendChild(approveBtn);
+            actions.appendChild(denyBtn);
+            card.appendChild(actions);
+        }
+        panel.appendChild(card);
+    }
+}
+
+async function approveShell(approvalId, approveBtn, denyBtn) {
+    approveBtn.disabled = true;
+    denyBtn.disabled = true;
+    const res = await api('/api/shell/approve', { approval_id: approvalId }, 'POST');
+    if (res && res.ok) {
+        toast('Approved — telling VektorCode to run it.');
+        await loadApprovals();
+        await sendChat(`Approved. Run the staged command now with approval_id ${approvalId}.`, false);
+    } else {
+        toast('Approve failed: ' + ((res && res.error) || 'unknown error'));
+        await loadApprovals();
+    }
+}
+
+async function denyShell(approvalId, approveBtn, denyBtn) {
+    approveBtn.disabled = true;
+    denyBtn.disabled = true;
+    const res = await api('/api/shell/deny', { approval_id: approvalId }, 'POST');
+    if (res && res.ok) {
+        toast('Denied — that command will not run.');
+    } else {
+        toast('Deny failed: ' + ((res && res.error) || 'unknown error'));
+    }
+    await loadApprovals();
 }
 
 function errorTextFor(status, serverError) {

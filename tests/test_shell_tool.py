@@ -176,6 +176,31 @@ class ShellToolTest(unittest.TestCase):
                              {"approval_id": "no-such-id"})
         self.assertEqual(status, 404)
 
+    def test_deny_removes_staged_command(self):
+        res, _ = self._call("run_shell", {"command": "echo denied"})
+        self.assertTrue(res.get("approval_required"), res)
+        approval_id = res["approval_id"]
+        status, body = _http(self.port, "POST", "/api/shell/deny",
+                             {"approval_id": approval_id})
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["ok"])
+        # A denied approval can no longer be approved or executed.
+        status, _ = _http(self.port, "POST", "/api/shell/approve",
+                          {"approval_id": approval_id})
+        self.assertEqual(status, 404)
+        res, _ = self._call("run_shell", {"command": "echo denied",
+                                          "approval_id": approval_id})
+        self.assertFalse(res["ok"])
+
+    def test_deny_unknown_id_404(self):
+        status, body = _http(self.port, "POST", "/api/shell/deny",
+                             {"approval_id": "no-such-id"})
+        self.assertEqual(status, 404)
+
+    def test_deny_missing_id_400(self):
+        status, body = _http(self.port, "POST", "/api/shell/deny", {})
+        self.assertEqual(status, 400)
+
     def test_env_scrubbed_of_keys(self):
         # Every real key name the app uses must be absent from the child
         # environment — not just _API_KEY names (Finding 2: GEMINI_KEYS,
