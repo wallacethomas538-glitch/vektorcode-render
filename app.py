@@ -40,7 +40,7 @@ PROVIDERS = [
     ('gemini', 'Gemini', 'GEMINI_KEYS', 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', 'gemini-4-hydrogen'),
     ('openrouter', 'OpenRouter', 'OPENROUTER_KEYS', 'https://openrouter.ai/api/v1/chat/completions', 'openrouter/auto'),
     ('meta', 'Meta', 'META_KEYS', 'https://api.llama.com/v1/chat/completions', 'Llama-4-Scout-17B-16E-Instruct-FP8'),
-    ('metamodel', 'Meta Model API (Muse Spark)', 'META_MODEL_API_KEY', 'https://api.meta.ai/v1/chat/completions', 'muse-spark'),
+    ('metamodel', 'Meta Model API (Muse Spark)', 'META_MODEL_API_KEY', 'https://api.meta.ai/v1/chat/completions', 'muse-spark-1.3'),
     ('qwen', 'Qwen', 'GROQ_KEYS', 'https://api.groq.com/openai/v1/chat/completions', 'qwen/qwen3.8-27b'),
     ('mistral', 'Mistral', 'MISTRAL_KEYS', 'https://api.mistral.ai/v1/chat/completions', 'mistral-small-latest'),
     ('together', 'Together AI', 'TOGETHER_KEYS', 'https://api.together.xyz/v1/chat/completions', 'meta-llama/Llama-3.3-70B-Instruct-Turbo'),
@@ -69,7 +69,7 @@ FREE_MODELS = {
     # Wallace's Meta hackathon credits. Wallace's explicit order 2026-12-03.
     # Deliberately NOT in FALLBACK_ORDER so credits are never spent silently;
     # it answers only when Wallace selects it.
-    'metamodel': ['muse-spark'],
+    'metamodel': ['muse-spark-1.3'],
     'qwen': ['qwen/qwen3.8-27b', 'qwen2.5:7b', 'qwen-plus'],
     'mistral': ['mistral-small-latest', 'codestral-latest'],
     'together': ['meta-llama/Llama-3.3-70B-Instruct-Turbo',
