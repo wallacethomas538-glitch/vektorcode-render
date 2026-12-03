@@ -759,3 +759,55 @@ body {
 @media (min-width: 901px) {
     .mobile-bar { display: none !important; }
 }
+
+/* SHELL COMMAND APPROVALS */
+.approval-panel {
+    margin: 10px 16px 0;
+    padding: 12px 14px;
+    background: rgba(0, 229, 255, 0.06);
+    border: 1px solid rgba(0, 229, 255, 0.45);
+    border-radius: 10px;
+    box-shadow: var(--neon-glow);
+}
+.approval-title {
+    font-weight: 700;
+    font-size: 0.85rem;
+    color: var(--accent-primary);
+    letter-spacing: 0.4px;
+    margin-bottom: 8px;
+}
+.approval-item { margin-bottom: 10px; }
+.approval-cmd {
+    background: var(--forge-bg);
+    border: var(--glass-border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-family: 'Consolas', 'Menlo', monospace;
+    font-size: 0.8rem;
+    color: var(--text-main);
+    white-space: pre-wrap;
+    word-break: break-all;
+    margin-bottom: 6px;
+}
+.approval-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+.approval-exp { font-size: 0.75rem; color: var(--text-dim); }
+.approval-done { font-size: 0.8rem; color: var(--accent-primary); }
+.btn-approve {
+    background: var(--accent-primary);
+    color: #04222b;
+    border: none;
+    border-radius: 8px;
+    padding: 8px 22px;
+    font-weight: 800;
+    font-size: 0.9rem;
+    cursor: pointer;
+    box-shadow: var(--neon-glow);
+}
+.btn-approve:hover { background: var(--accent-secondary); color: #ffffff; }
+.btn-approve:disabled { opacity: 0.55; cursor: wait; box-shadow: none; }

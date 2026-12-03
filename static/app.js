@@ -1328,6 +1328,94 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 });
 
+/* ---------- shell command approvals ---------- */
+
+// Staged run_shell commands wait here for Wallace's own tap. The backend
+// stages a command and returns an approval_id; nothing runs until Wallace
+// approves that exact command (POST /api/shell/approve), then the model
+// re-issues run_shell with {command, approval_id}. This panel polls
+// GET /api/shell/approvals and renders one Approve button per staged
+// command. Not approving lets the command expire (10 minutes).
+
+let approvalSignature = '';
+
+function approvalCountdown(seconds) {
+    const s = Math.max(0, Math.floor(seconds || 0));
+    if (s >= 60) return 'expires in ' + Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+    return 'expires in ' + s + 's';
+}
+
+async function refreshApprovals() {
+    const panel = $('approval-panel');
+    if (!panel) return;
+    let raw;
+    try {
+        raw = await apiRaw('/api/shell/approvals');
+    } catch (_) {
+        return; // network blip — next poll retries; never spam the login prompt
+    }
+    if (raw.status !== 200 || !raw.data || !Array.isArray(raw.data.approvals)) {
+        panel.style.display = 'none';
+        approvalSignature = '';
+        return;
+    }
+    const items = raw.data.approvals;
+    if (!items.length) {
+        panel.style.display = 'none';
+        approvalSignature = '';
+        return;
+    }
+    // Re-render only when the set of approvals (or their approved flags)
+    // changes, so a button is never rebuilt under Wallace's finger.
+    const signature = items.map((a) => a.approval_id + ':' + (a.approved ? '1' : '0')).join('|');
+    if (signature === approvalSignature) {
+        // Same set — just refresh the countdown labels in place.
+        items.forEach((a) => {
+            const el = $('approval-exp-' + a.approval_id);
+            if (el) el.textContent = approvalCountdown(a.expires_in_s);
+        });
+        return;
+    }
+    approvalSignature = signature;
+    panel.innerHTML =
+        '<div class="approval-title"><i class="fas fa-shield-halved"></i> Command waiting for your approval</div>' +
+        items.map((a) =>
+            '<div class="approval-item">' +
+                '<pre class="approval-cmd">' + esc(a.command) + '</pre>' +
+                '<div class="approval-row">' +
+                    '<span class="approval-exp" id="approval-exp-' + esc(a.approval_id) + '">' + approvalCountdown(a.expires_in_s) + '</span>' +
+                    (a.approved
+                        ? '<span class="approval-done"><i class="fas fa-check"></i> Approved — tell VektorCode "approved" in chat so it runs it</span>'
+                        : '<button class="btn-approve" onclick="approveCommand(\'' + esc(a.approval_id) + '\', this)">Approve</button>') +
+                '</div>' +
+            '</div>'
+        ).join('') +
+        '<p class="panel-note">Nothing runs until you tap Approve. Not approving lets the command expire on its own.</p>';
+    panel.style.display = 'block';
+}
+
+async function approveCommand(approvalId, btn) {
+    if (btn) { btn.disabled = true; btn.textContent = 'Approving…'; }
+    let raw;
+    try {
+        raw = await apiRaw('/api/shell/approve', { approval_id: approvalId }, 'POST');
+    } catch (_) {
+        toast('Network error: could not reach the server.');
+        if (btn) { btn.disabled = false; btn.textContent = 'Approve'; }
+        return;
+    }
+    if (raw.status === 200 && raw.data && raw.data.ok) {
+        toast('Approved. Tell VektorCode "approved" in chat so it runs the command.');
+        approvalSignature = ''; // force re-render with the approved state
+        refreshApprovals();
+        return;
+    }
+    const msg = (raw.data && raw.data.error) ? raw.data.error : 'HTTP ' + raw.status;
+    toast('Approval failed: ' + msg);
+    if (btn) { btn.disabled = false; btn.textContent = 'Approve'; }
+    refreshApprovals();
+}
+
 async function init() {
     initVoice();
     await refreshState();
@@ -1341,6 +1429,11 @@ async function init() {
         setCurrentSession(null); // stored session no longer exists server-side
     }
     renderSessions();
+    // Pending shell-command approvals: show them as soon as VektorCode
+    // stages one, and keep the countdowns honest. When logged out,
+    // refreshApprovals hides the panel on 401 instead of prompting.
+    refreshApprovals();
+    setInterval(refreshApprovals, 5000);
 }
 
 init();

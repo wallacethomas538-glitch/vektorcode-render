@@ -147,6 +147,10 @@
                 <!-- Messages appear here -->
             </div>
 
+            <div id="approval-panel" class="approval-panel" style="display:none;" role="region" aria-label="Pending command approvals">
+                <!-- Staged shell commands awaiting Wallace's approval, loaded via JS from /api/shell/approvals -->
+            </div>
+
             <div class="input-area">
                 <div class="input-wrapper">
                     <button id="tool-toggle" class="btn-tool" title="Show skills / tools" aria-label="Show skills and tools" onclick="toggleSkills()"><i class="fas fa-tools"></i></button>
