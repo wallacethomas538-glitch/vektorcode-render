@@ -503,7 +503,7 @@ body {
 }
 
 /* Pending shell approvals — Wallace's Approve/Deny tap (2026-12-03) */
-.approvals-panel { display: flex; flex-direction: column; gap: 8px; padding: 0 12px; }
+.approvals-panel { display: flex; flex-direction: column; gap: 8px; padding: 0 12px; flex: 0 0 auto; max-height: 45dvh; overflow-y: auto; }
 .approvals-panel:empty { padding: 0; }
 .approval-card {
     border: 1px solid var(--accent-primary);
