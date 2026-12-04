@@ -573,6 +573,33 @@ async function toggleTool(id, enabled, checkbox) {
     await refreshState();
 }
 
+// Command view: full-screen big-text page for talking to the agent.
+// Moves the real approvals panel + input area into the overlay (same IDs,
+// same handlers) and puts them back on close — nothing is duplicated.
+let commandViewHome = null;
+function toggleCommandView() {
+    const view = $('command-view');
+    const slot = $('command-slot');
+    const panel = $('approvals-panel');
+    const input = document.querySelector('.input-area');
+    if (!view || !slot || !panel || !input) return;
+    if (view.classList.contains('open')) {
+        if (commandViewHome) {
+            commandViewHome.parent.insertBefore(input, commandViewHome.afterInput);
+            commandViewHome.parent.insertBefore(panel, input);
+            commandViewHome = null;
+        }
+        view.classList.remove('open');
+    } else {
+        commandViewHome = { parent: input.parentNode, afterInput: input.nextSibling };
+        slot.appendChild(panel);
+        slot.appendChild(input);
+        view.classList.add('open');
+        const ta = $('user-input');
+        if (ta) ta.focus();
+    }
+}
+
 function toggleSkills() {
     // The tool-toggle button jumps to the skills panel (left drawer on mobile).
     const panel = $('mind-panel');

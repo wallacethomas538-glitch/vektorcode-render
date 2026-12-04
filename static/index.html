@@ -13,6 +13,7 @@
         <div class="mobile-bar">
             <button onclick="togglePanel('mind')"><i class="fas fa-bars"></i> Menu</button>
             <button onclick="togglePanel('forge')"><i class="fas fa-code"></i> Forge</button>
+            <button onclick="toggleCommandView()"><i class="fas fa-terminal"></i> Command</button>
         </div>
         <div class="mobile-model-bar">
             <label for="mobile-provider" class="visually-hidden">Provider</label>
@@ -138,6 +139,7 @@
                     <label class="voice-toggle" title="Read agent replies aloud (Web Speech, output only)">
                         <input type="checkbox" id="speak-toggle"> Voice
                     </label>
+                    <button onclick="toggleCommandView()" class="btn-icon" title="Command view" aria-label="Command view"><i class="fas fa-terminal"></i></button>
                     <button onclick="clearChat()" class="btn-icon" title="Clear Chat" aria-label="Clear chat"><i class="fas fa-trash"></i></button>
                     <button onclick="openSettings()" class="btn-icon" title="Settings" aria-label="Open settings"><i class="fas fa-cog"></i></button>
                 </div>
@@ -266,6 +268,15 @@
                 <!-- Results via JS, populated from real sessions/models/tools -->
             </div>
         </div>
+    </div>
+
+    <!-- COMMAND VIEW: big-text full-screen talk-to-the-agent page -->
+    <div id="command-view" class="command-view" role="dialog" aria-modal="true" aria-label="Command view">
+        <div class="command-header">
+            <span class="command-title">Command the Super Agent</span>
+            <button onclick="toggleCommandView()" class="btn-close" aria-label="Close command view"><i class="fas fa-times"></i></button>
+        </div>
+        <div id="command-slot" class="command-slot"></div>
     </div>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
