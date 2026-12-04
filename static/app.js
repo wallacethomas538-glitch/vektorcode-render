@@ -706,6 +706,12 @@ async function loadApprovals() {
         }
         panel.appendChild(card);
     }
+    // Keep the newest approval in view on small screens: when a new card
+    // arrives, scroll the panel to the bottom so its Approve button shows.
+    if (pending.length > (loadApprovals._lastCount || 0)) {
+        panel.scrollTop = panel.scrollHeight;
+    }
+    loadApprovals._lastCount = pending.length;
 }
 
 async function approveShell(approvalId, approveBtn, denyBtn) {
