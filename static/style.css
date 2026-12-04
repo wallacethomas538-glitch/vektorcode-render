@@ -184,6 +184,9 @@ body {
 /* INPUT AREA */
 .input-area {
     padding: 20px 40px 30px;
+    position: sticky;
+    bottom: 0;
+    z-index: 60;
 }
 
 .input-wrapper {
@@ -534,6 +537,21 @@ body {
 .approval-approve { background: var(--accent-primary); color: #000; }
 .approval-deny { background: none; color: var(--text-primary); }
 .approval-actions button:disabled { opacity: 0.5; cursor: default; }
+
+/* Command view — big-text full-screen talk-to-the-agent page (Wallace, 2026-12-03).
+   Reachable from the mobile bar and the desktop header, in any format. */
+.command-view { display: none; position: fixed; inset: 0; z-index: 1000; background: #050507; flex-direction: column; }
+.command-view.open { display: flex; }
+.command-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: var(--glass-border); }
+.command-title { font-size: 1.15rem; font-weight: 700; color: var(--accent-primary); }
+.command-slot { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: flex-end; gap: 10px; padding: 12px; overflow-y: auto; }
+.command-view #user-input { font-size: 18px; min-height: 110px; }
+.command-view .btn-send { padding: 14px 18px; font-size: 1.1rem; }
+.command-view .approvals-panel { max-height: 45dvh; }
+.command-view .approval-card { font-size: 1rem; }
+.command-view .approval-command { font-size: 0.95rem; }
+.command-view .approval-actions button { padding: 14px; font-size: 1.05rem; }
+.command-view .input-area { padding: 8px 4px calc(10px + env(safe-area-inset-bottom, 0px)); }
 
 /* Long-term memory panel (Option B web access, 2026-11-07) */
 .memory-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
