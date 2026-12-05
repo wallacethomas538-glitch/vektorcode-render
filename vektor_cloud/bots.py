@@ -151,6 +151,27 @@ def _resolved(path) -> Path:
     return Path(os.path.expanduser(str(path))).resolve()
 
 
+def _fs_boundary_roots(sandbox_root=None):
+    """Filesystem boundary for bot reads (Big Chat P1, round 2): the
+    repo/workdir tree the app runs in, the dispatch's sandbox root,
+    and any explicit workspace dirs named in VEKTOR_BOT_FS_ROOTS
+    (os.pathsep-separated). A resolved path outside every root is
+    denied to every bot — Vault metadata access included. The secret
+    -name guard (P0-4) still applies inside the boundary."""
+    roots = [REPO_ROOT]
+    if sandbox_root:
+        roots.append(_resolved(sandbox_root))
+    for extra in os.environ.get("VEKTOR_BOT_FS_ROOTS", "").split(os.pathsep):
+        if extra.strip():
+            roots.append(_resolved(extra.strip()))
+    seen, out = set(), []
+    for root in roots:
+        if str(root) not in seen:
+            seen.add(str(root))
+            out.append(root)
+    return tuple(out)
+
+
 def _is_secret_resolved(p: Path) -> bool:
     if _SECRET_NAME_RE.match(p.name):
         return True
@@ -283,6 +304,9 @@ class BotContext:
         self._mcp_caller = mcp_caller
         self._receipt_sink = receipt_sink or _default_receipt_sink
         self._sandbox_root = str(sandbox_root or REPO_ROOT)
+        # Filesystem boundary (P1 round 2): repo tree + this dispatch's
+        # sandbox root + VEKTOR_BOT_FS_ROOTS workspace dirs.
+        self._fs_roots = _fs_boundary_roots(self._sandbox_root)
         self._antivirus = antivirus
         self._fetcher = fetcher
         self._resolver = resolver
@@ -529,14 +553,31 @@ class BotContext:
             raise
         return {"url": url, "status": status, "final_url": final_url}
 
-    # -- filesystem (secret guard; Vault metadata-only) --------------------
+    # -- filesystem (boundary + secret guard; Vault metadata-only) --------
+    def _in_fs_boundary(self, resolved):
+        return any(resolved == root or resolved.is_relative_to(root)
+                   for root in self._fs_roots)
+
+    def check_fs_boundary(self, path, what):
+        """Boundary half of the fs guard (P1 round 2), for callers
+        that hand a path to scanning machinery instead of reading it
+        through this context. Returns the resolved Path."""
+        resolved = _resolved(path)
+        if not self._in_fs_boundary(resolved):
+            self._deny(f"{what}:{path}",
+                       "outside the bot filesystem boundary ("
+                       + ", ".join(str(r) for r in self._fs_roots) + ")")
+        return resolved
+
     def _guard_fs_path(self, path, what):
-        """Resolve a path and apply the secret-file rule (P0-4):
+        """Resolve a path and apply the filesystem boundary (P1 round
+        2) plus the secret-file rule (P0-4): resolved paths outside
+        the boundary are denied to every bot (Vault metadata too);
         secret-bearing targets (by given name OR resolved target,
         symlinks/traversal/~/alternate forms included) are denied to
         every bot for contents, and for metadata to every bot except
         Vault. Returns the resolved Path."""
-        resolved = _resolved(path)
+        resolved = self.check_fs_boundary(path, what)
         if _is_secret_resolved(resolved) or is_secret_path(path):
             if what == "stat" and self.bot.id == "vault":
                 return resolved
@@ -595,6 +636,10 @@ class BotContext:
         lane is mapping them (metadata only)."""
         self._need_backend("filesystem_read")
         root = Path(os.path.expanduser(str(root)))
+        # The walk root itself must sit inside the boundary (P1 round
+        # 2) — listing names outside it leaks directory structure.
+        # Files found are still read only through the guarded methods.
+        self.check_fs_boundary(root, "walk_files")
         out = []
         if root.is_file():
             return [root]
@@ -679,6 +724,10 @@ def work_antivirus(ctx, task, params):
         ctx._deny(f"antivirus:{target}",
                   "secret-bearing file target; Vault maps secret "
                   "metadata, bots never open secret files")
+    # Scan targets stay inside the filesystem boundary (P1 round 2):
+    # the AV machinery reads file bytes for hashing, so its root is
+    # held to the same boundary as direct reads.
+    ctx.check_fs_boundary(target, "antivirus")
     av = ctx.get_antivirus()
     report = av.scan(target)
     findings = report.get("findings", [])
@@ -721,7 +770,10 @@ def work_aegis(ctx, task, params):
             ctx._deny(f"scan_file:{path}",
                       "secret-bearing file; Aegis does not scan secret "
                       "files — Vault maps their metadata only")
-        report = aegis_mod.scan_file(os.path.expanduser(str(path)))
+        # Same boundary as direct reads (P1 round 2): scan_file hands
+        # the path to the AV machinery, which reads the bytes.
+        resolved = ctx.check_fs_boundary(path, "scan_file")
+        report = aegis_mod.scan_file(str(resolved))
         return {"status": "completed",
                 "summary": f"Aegis file scan of {path}: "
                            f"{len(report.get('findings', []))} findings",

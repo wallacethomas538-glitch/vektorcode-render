@@ -14,18 +14,30 @@ keyed by server id, so one slow or dead server never blocks another.
 A server that never answers is `connected: False` with the error
 string — it never blocks chat.
 """
+import http.client
+import ipaddress
 import json
 import os
 import re
+import socket
+import ssl
 import threading
 import time
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import urljoin, urlsplit
+
+from vektor_cloud.egress import EgressBlocked, guard_url
+from vektor_cloud.vektorbot_http import PinnedHTTPS
 
 PROTOCOL_VERSION = "2025-03-26"
 STATUS_TTL = 60
 LIST_TTL = 60
+
+# Redirect handling for the guarded transport (Big Chat P0, round 2):
+# every hop re-runs the egress guard and the DNS public-address check,
+# hops are capped, and auth headers never cross to a different host.
+MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 _TRANSPORTS = ("streamable-http", "sse")
 _AUTH_KINDS = ("none", "bearer", "api-key", "header")
@@ -123,11 +135,148 @@ def mcp_url(cfg):
 
     The registry hosts (extra_hosts) are additive for MCP calls only;
     the hardcoded allowlist is never mutated at runtime."""
-    from vektor_cloud.egress import guard_url
     if not cfg.url:
         return ""
     guard_url(cfg.url, extra_hosts=cfg.extra_hosts)
     return cfg.url
+
+
+# ---------------------------------------------------------------------------
+# Guarded transport (Big Chat P0, round 2): no urlopen anywhere in this
+# module. Every request — and every redirect hop — passes egress.guard_url
+# and a DNS check that refuses non-public addresses (DNS-rebinding /
+# redirect-SSRF defense, mirroring bots.BotContext). The validated
+# address is pinned into the TLS connection (PinnedHTTPS preserves SNI).
+# Auth headers are stripped when a redirect crosses to a different host,
+# so credentials can never be forwarded to a redirect target.
+# ---------------------------------------------------------------------------
+
+def _resolve_host(host):
+    """All A/AAAA addresses for `host` (tests inject their own)."""
+    return sorted({item[4][0] for item in socket.getaddrinfo(
+        host, 443, type=socket.SOCK_STREAM)})
+
+
+def _request_once(method, url, headers, body, timeout, address):
+    """One HTTP(S) request with NO redirect following. Returns
+    (status, headers, response); header names are lowercased. The
+    connection is stashed on the response (`_vc_conn`/`_vc_sock`) so
+    streaming callers can bound reads and close cleanly. Tests inject
+    a fake by monkeypatching this function."""
+    p = urlsplit(url)
+    host = (p.hostname or "").lower()
+    path = p.path or "/"
+    if p.query:
+        path += "?" + p.query
+    if host in _LOOPBACK_HOSTS:
+        port = p.port or (443 if p.scheme == "https" else 80)
+        if p.scheme == "https":
+            conn = http.client.HTTPSConnection(
+                "127.0.0.1", port, timeout=timeout,
+                context=ssl.create_default_context())
+        else:
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", port, timeout=timeout)
+    else:
+        conn = PinnedHTTPS(host, address, timeout)
+    conn.request(method, path, body=body, headers=headers)
+    response = conn.getresponse()
+    response._vc_conn = conn
+    response._vc_sock = conn.sock
+    return (response.status,
+            {k.lower(): v for k, v in response.getheaders()}, response)
+
+
+def _close_response(response):
+    """Close a response and its connection, tolerating fakes."""
+    try:
+        response.close()
+    except Exception:
+        pass
+    conn = getattr(response, "_vc_conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _drain_close(response):
+    """Consume (best-effort) and close an intermediate redirect hop."""
+    try:
+        response.read()
+    except Exception:
+        pass
+    _close_response(response)
+
+
+def _strip_auth_headers(cfg, headers):
+    """Drop credential-bearing headers for a cross-host redirect: the
+    Authorization header, this server's configured auth header, and
+    the MCP session id (a bearer-equivalent) never leave the host
+    they were minted for."""
+    drop = {"authorization", "mcp-session-id",
+            (cfg.auth_header or "x-api-key").lower()}
+    return {k: v for k, v in headers.items() if k.lower() not in drop}
+
+
+def _guarded_open(cfg, method, url, headers, body, timeout):
+    """Open one request, following redirects manually. EVERY hop —
+    including the first — re-runs egress.guard_url (with this server's
+    MCP-only extra_hosts) and the DNS public-address check; a redirect
+    from a public host to loopback is refused outright; https->http
+    downgrades fail the guard; hops are capped. Returns
+    (status, headers, response) with the final response still open —
+    the caller reads and closes it. Raises EgressBlocked for guard /
+    DNS refusals; transport errors propagate as OSError/HTTPException
+    for the caller to wrap."""
+    current = url
+    original_host = (urlsplit(url).hostname or "").lower()
+    cur_method, cur_body, cur_headers = method, body, dict(headers)
+    for hop in range(MAX_REDIRECTS + 1):
+        p = guard_url(current, extra_hosts=cfg.extra_hosts)
+        host = (p.hostname or "").lower()
+        if host in _LOOPBACK_HOSTS:
+            if original_host not in _LOOPBACK_HOSTS:
+                raise EgressBlocked(
+                    "redirect to loopback host refused "
+                    "(redirect-based SSRF defense)")
+            address = "127.0.0.1"
+        else:
+            addresses = _resolve_host(host)
+            if not addresses:
+                raise EgressBlocked(
+                    f"DNS returned no addresses for {host}")
+            for ip in addresses:
+                if not ipaddress.ip_address(ip).is_global:
+                    raise EgressBlocked(
+                        f"{host} resolves to non-public address {ip} — "
+                        f"refused (DNS-rebinding / SSRF defense)")
+            address = addresses[0]
+        status, resp_headers, response = _request_once(
+            cur_method, current, cur_headers, cur_body, timeout, address)
+        resp_headers = {str(k).lower(): v
+                        for k, v in resp_headers.items()}
+        if status in _REDIRECT_STATUSES and resp_headers.get("location"):
+            _drain_close(response)
+            if hop == MAX_REDIRECTS:
+                raise EgressBlocked(
+                    f"too many redirects (>{MAX_REDIRECTS}) — refused")
+            nxt = urljoin(current, resp_headers["location"])
+            if (urlsplit(nxt).hostname or "").lower() != host:
+                cur_headers = _strip_auth_headers(cfg, cur_headers)
+            if status == 303 or (status in (301, 302)
+                                 and cur_method == "POST"):
+                # Standard semantics: 301/302/303 turn a POST into a
+                # bodyless GET (what urlopen did before).
+                cur_method, cur_body = "GET", None
+                cur_headers = {
+                    k: v for k, v in cur_headers.items()
+                    if k.lower() != "content-type"}
+            current = nxt
+            continue
+        return status, resp_headers, response
+    raise EgressBlocked("redirect loop — refused")  # unreachable
 
 
 def configured(cfg):
@@ -177,23 +326,21 @@ def _post_http(cfg, payload, session_id=None, timeout=30):
     url = mcp_url(cfg)
     if not url:
         raise MCPError("MCP URL is not set")
-    request = Request(
-        url, data=json.dumps(payload).encode(),
-        headers=_headers(cfg, session_id), method="POST")
     try:
-        with urlopen(request, timeout=timeout) as response:
-            raw = response.read().decode("utf-8", "replace")
-            content_type = response.headers.get("Content-Type", "")
-            new_session = response.headers.get("Mcp-Session-Id")
-    except HTTPError as exc:
-        detail = ""
+        status, resp_headers, response = _guarded_open(
+            cfg, "POST", url, _headers(cfg, session_id),
+            json.dumps(payload).encode(), timeout)
         try:
-            detail = exc.read().decode("utf-8", "replace")[:300]
-        except Exception:
-            pass
-        raise MCPError(f"MCP HTTP {exc.code}: {detail}".strip())
-    except (URLError, TimeoutError, OSError) as exc:
+            raw = response.read().decode("utf-8", "replace")
+        finally:
+            _close_response(response)
+    except (TimeoutError, OSError, http.client.HTTPException,
+            ssl.SSLError) as exc:
         raise MCPError(f"MCP connection failed: {exc}")
+    if status >= 400:
+        raise MCPError(f"MCP HTTP {status}: {raw[:300]}".strip())
+    content_type = resp_headers.get("content-type", "")
+    new_session = resp_headers.get("mcp-session-id")
     if not raw.strip():
         return None, new_session
     if ("text/event-stream" in content_type
@@ -228,24 +375,31 @@ class _SSEConnection:
         headers = {"Accept": "text/event-stream",
                    "User-Agent": "VektorCode/1.0"}
         headers.update(_auth_headers(self.cfg))
-        request = Request(url, headers=headers, method="GET")
         try:
-            self.response = urlopen(request, timeout=timeout)
-        except HTTPError as exc:
+            status, _resp_headers, response = _guarded_open(
+                self.cfg, "GET", url, headers, None, timeout)
+        except (TimeoutError, OSError, http.client.HTTPException,
+                ssl.SSLError) as exc:
+            raise MCPError(f"MCP connection failed: {exc}")
+        if status >= 400:
             detail = ""
             try:
-                detail = exc.read().decode("utf-8", "replace")[:200]
+                detail = response.read().decode(
+                    "utf-8", "replace")[:200]
             except Exception:
                 pass
-            raise MCPError(f"MCP HTTP {exc.code}: {detail}".strip())
-        except (URLError, TimeoutError, OSError) as exc:
-            raise MCPError(f"MCP connection failed: {exc}")
+            _close_response(response)
+            raise MCPError(f"MCP HTTP {status}: {detail}".strip())
+        self.response = response
         # The raw socket, so each read can be bounded by the call's own
-        # deadline (see _read_event). Private attribute, guarded.
-        try:
-            self._sock = self.response.fp.raw._sock
-        except Exception:
-            self._sock = None
+        # deadline (see _read_event). Stashed by _request_once; the
+        # fp.raw fallback covers injected fakes.
+        self._sock = getattr(response, "_vc_sock", None)
+        if self._sock is None:
+            try:
+                self._sock = self.response.fp.raw._sock
+            except Exception:
+                self._sock = None
         deadline = time.time() + timeout
         while time.time() < deadline:
             event = self._read_event(deadline)
@@ -305,21 +459,24 @@ class _SSEConnection:
         if endpoint.startswith("/"):
             base = urlsplit(self.cfg.url)
             endpoint = f"{base.scheme}://{base.netloc}{endpoint}"
-        request = Request(
-            endpoint, data=json.dumps(payload).encode(),
-            headers=_headers(self.cfg), method="POST")
+        # The endpoint URL is server-named — untrusted. It goes through
+        # the same guarded transport as everything else, so a hostile
+        # server cannot point our POST (with auth headers) at an
+        # arbitrary host (Big Chat P0, round 2).
         try:
-            with urlopen(request, timeout=timeout) as response:
-                response.read()
-        except HTTPError as exc:
-            detail = ""
+            status, _resp_headers, response = _guarded_open(
+                self.cfg, "POST", endpoint, _headers(self.cfg),
+                json.dumps(payload).encode(), timeout)
             try:
-                detail = exc.read().decode("utf-8", "replace")[:200]
-            except Exception:
-                pass
-            raise MCPError(f"MCP HTTP {exc.code}: {detail}".strip())
-        except (URLError, TimeoutError, OSError) as exc:
+                detail = response.read().decode(
+                    "utf-8", "replace")[:200]
+            finally:
+                _close_response(response)
+        except (TimeoutError, OSError, http.client.HTTPException,
+                ssl.SSLError) as exc:
             raise MCPError(f"MCP connection failed: {exc}")
+        if status >= 400:
+            raise MCPError(f"MCP HTTP {status}: {detail}".strip())
         if payload.get("id") is None:
             return None
         deadline = time.time() + timeout
@@ -340,13 +497,11 @@ class _SSEConnection:
         return None
 
     def close(self):
-        try:
-            if self.response is not None:
-                self.response.close()
-        except Exception:
-            pass
+        if self.response is not None:
+            _close_response(self.response)
         self.response = None
         self.endpoint = None
+        self._sock = None
 
 
 def _open_session(cfg, force=False):

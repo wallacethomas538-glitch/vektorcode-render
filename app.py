@@ -936,6 +936,10 @@ def vektor_system_prompt():
 # Setting a tool password is what turns auth enforcement on everywhere.
 AUTH_COOKIE = "vc_auth"
 AUTH_TTL_SECONDS = 30 * 24 * 3600
+# Single-password system: every login is the same account. The subject
+# claim names that account so approvals record WHO (account + session),
+# not just a session fingerprint (Big Chat P1, round 2).
+AUTH_SUBJECT = "owner"
 _PROCESS_SECRET = secrets.token_hex(32)
 HISTORY_LIMIT = 20  # max prior session messages sent as LLM context
 
@@ -953,7 +957,8 @@ def _b64url_decode(text):
 
 
 def issue_auth_token():
-    payload = json.dumps({"exp": int(time.time()) + AUTH_TTL_SECONDS},
+    payload = json.dumps({"exp": int(time.time()) + AUTH_TTL_SECONDS,
+                          "sub": AUTH_SUBJECT},
                          separators=(",", ":")).encode()
     body = _b64url(payload)
     sig = _b64url(hmac.new(_session_secret(), body.encode("ascii"),
@@ -972,6 +977,20 @@ def verify_auth_token(token):
         return int(payload.get("exp", 0)) > time.time()
     except (ValueError, KeyError, TypeError, AttributeError):
         return False
+
+
+def token_subject(token):
+    """The subject claim of a VALID token, or None. Tokens issued
+    before the subject claim existed carry only `exp` — they still
+    verify (verify_auth_token), they just have no subject."""
+    if not verify_auth_token(token):
+        return None
+    try:
+        body = token.split(".", 1)[0]
+        sub = json.loads(_b64url_decode(body)).get("sub")
+        return sub if isinstance(sub, str) and sub else None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def require_auth(handler):
@@ -997,11 +1016,14 @@ def require_auth(handler):
 def _approver_identity(handler):
     """Approver identity for staged bot approvals — derived ONLY from
     the authenticated session, never from client-supplied fields and
-    never a hardcoded name (Big Chat P0-1). A valid vc_auth session is
-    identified by a hash prefix of its token; when auth is disabled
-    (no tool password configured, local dev) the identity says so.
-    Returns None when a password is configured but no valid session
-    is present (require_auth would already have refused)."""
+    never a hardcoded name (Big Chat P0-1). Identity = the token's
+    subject claim + a session fingerprint: `vc-auth:owner:<fp12>`.
+    Legacy tokens without a subject still verify and fall back to a
+    fingerprint-only identity labeled as such: `vc-auth:session:<fp12>`
+    (Big Chat P1, round 2). When auth is disabled (no tool password
+    configured, local dev) the identity says so. Returns None when a
+    password is configured but no valid session is present
+    (require_auth would already have refused)."""
     cookie = handler.headers.get("Cookie", "") or ""
     for part in cookie.split(";"):
         part = part.strip()
@@ -1009,7 +1031,10 @@ def _approver_identity(handler):
             token = part[len(AUTH_COOKIE) + 1:]
             if verify_auth_token(token):
                 digest = hashlib.sha256(token.encode()).hexdigest()[:12]
-                return f"vc-auth:{digest}"
+                subject = token_subject(token)
+                if subject:
+                    return f"vc-auth:{subject}:{digest}"
+                return f"vc-auth:session:{digest}"
     if not os.environ.get("VEKTORCODE_TOOL_PASSWORD"):
         return "local-dev-no-auth"
     return None
@@ -2373,9 +2398,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/receipt":
             # Receipts are the audit trail (shell approvals record the
             # command); unauthenticated callers must not be able to
-            # forge them.
+            # forge them. Authenticated clients still cannot claim an
+            # approval (Big Chat P1, round 2): a client-written receipt
+            # is always recorded approved=False and stamped
+            # source="client_manual" server-side, whatever the client
+            # sent. Server-generated receipts (bot approvals, shell
+            # flow) never pass through here and keep their real
+            # approver.
             if not require_auth(self): self.send_json({"ok":False,"error":"Authentication required"}, 401); return
-            receipt(data.get("action","manual action"), data.get("detail",{}), data.get("sensitive",False), data.get("approved",False)); self.send_json({"ok":True}); return
+            detail = data.get("detail", {})
+            if isinstance(detail, dict):
+                detail = {**detail, "source": "client_manual"}
+            else:
+                detail = {"value": detail, "source": "client_manual"}
+            receipt(data.get("action","manual action"), detail, data.get("sensitive",False), False); self.send_json({"ok":True}); return
         if path == "/api/memory/save":
             # Durable memory (2026-11-07): the old version appended to a
             # file under VEKTOR_STATE/memories — ephemeral on Render, lost

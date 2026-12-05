@@ -269,7 +269,8 @@ def test_safe_dispatch_executes_without_approval(tmp_path):
     target = tmp_path / "ok.py"
     target.write_text("x = 1\n")
     result = bots.dispatch("audit this code", bot_id="lens",
-                           params={"path": str(target)}, receipt_sink=sink)
+                           params={"path": str(target)}, receipt_sink=sink,
+                           sandbox_root=tmp_path)
     assert result["executed"] is True
     assert result["result"]["findings"] == []
 
@@ -330,7 +331,7 @@ def test_vault_reports_locations_never_values(tmp_path):
     (tmp_path / "normal.txt").write_text("hello\n")
     result = bots.dispatch("where do our api keys live", bot_id="vault",
                            params={"path": str(tmp_path)},
-                           receipt_sink=sink)
+                           receipt_sink=sink, sandbox_root=tmp_path)
     blob = json.dumps(result)
     assert secret not in blob
     files = result["result"]["files"]
@@ -353,7 +354,8 @@ def test_lens_catches_bare_except_and_secret(tmp_path):
         "except:\n"
         "    pass\n")
     result = bots.dispatch("audit this code", bot_id="lens",
-                           params={"path": str(target)}, receipt_sink=sink)
+                           params={"path": str(target)}, receipt_sink=sink,
+                           sandbox_root=tmp_path)
     checks = {(f["check"], f["line"]) for f in result["result"]["findings"]}
     assert ("bare_except", 5) in checks
     assert ("swallowed_error", 5) in checks
@@ -396,12 +398,14 @@ def test_security_b_secret_file_read_denied(tmp_path):
     secret_file = tmp_path / ".env"
     secret_file.write_text("TOKEN=abc\n")
     for bot_id in ("lens", "vault", "scout", "proof"):
-        ctx = bots.BotContext(bots.BOTS[bot_id], receipt_sink=sink)
+        ctx = bots.BotContext(bots.BOTS[bot_id], receipt_sink=sink,
+                              sandbox_root=tmp_path)
         with pytest.raises(bots.BotDenied):
             ctx.read_file(str(secret_file))
     assert sum(1 for c in calls if c["action"] == "bot_denied") == 4
     # Vault may stat it (metadata only).
-    ctx = bots.BotContext(bots.BOTS["vault"], receipt_sink=sink)
+    ctx = bots.BotContext(bots.BOTS["vault"], receipt_sink=sink,
+                          sandbox_root=tmp_path)
     meta = ctx.stat_file(str(secret_file))
     assert meta["exists"] is True and "mode" in meta
 
@@ -525,7 +529,7 @@ def test_proof_hashes_and_labels(tmp_path):
     target.write_text("proof me\n")
     result = bots.dispatch("collect evidence", bot_id="proof",
                            params={"paths": [str(target)]},
-                           receipt_sink=sink)
+                           receipt_sink=sink, sandbox_root=tmp_path)
     ev = result["result"]["evidence"][0]
     assert ev["label"] == "VERIFIED"
     assert ev["sha256"] == hashlib.sha256(b"proof me\n").hexdigest()
@@ -1068,10 +1072,12 @@ def test_secret_symlink_denied(tmp_path):
     secret.write_text("FAKE_SECRET=1")
     link = tmp_path / "innocent.py"
     link.symlink_to(secret)
-    ctx = bots.BotContext(bots.BOTS["shadow"], receipt_sink=sink)
+    ctx = bots.BotContext(bots.BOTS["shadow"], receipt_sink=sink,
+                          sandbox_root=tmp_path)
     with pytest.raises(bots.BotDenied):
         ctx.read_file(link)
-    lens = bots.BotContext(bots.BOTS["lens"], receipt_sink=sink)
+    lens = bots.BotContext(bots.BOTS["lens"], receipt_sink=sink,
+                           sandbox_root=tmp_path)
     with pytest.raises(bots.BotDenied):
         lens.read_source(link)
     result = bots.BOTS["lens"].work(lens, "audit", {"path": str(tmp_path)})
@@ -1096,12 +1102,14 @@ def test_secret_dir_denied(tmp_path):
     ssh.mkdir()
     key = ssh / "id_ed25519"
     key.write_text("FAKE KEY")
-    ctx = bots.BotContext(bots.BOTS["shadow"], receipt_sink=sink)
+    ctx = bots.BotContext(bots.BOTS["shadow"], receipt_sink=sink,
+                          sandbox_root=tmp_path)
     with pytest.raises(bots.BotDenied):
         ctx.read_file(key)
     with pytest.raises(bots.BotDenied):
         ctx.stat_file(key)
-    vault = bots.BotContext(bots.BOTS["vault"], receipt_sink=sink)
+    vault = bots.BotContext(bots.BOTS["vault"], receipt_sink=sink,
+                            sandbox_root=tmp_path)
     meta = vault.stat_file(key)  # Vault: metadata only, no contents
     assert meta["exists"] is True
     assert "FAKE KEY" not in json.dumps(meta)
@@ -1114,10 +1122,12 @@ def test_stat_secret_only_vault(tmp_path):
     secret = tmp_path / "credentials.json"
     secret.write_text("{}")
     for bot_id in ("lens", "shadow", "proof", "watchtower", "gauge"):
-        ctx = bots.BotContext(bots.BOTS[bot_id], receipt_sink=sink)
+        ctx = bots.BotContext(bots.BOTS[bot_id], receipt_sink=sink,
+                              sandbox_root=tmp_path)
         with pytest.raises(bots.BotDenied):
             ctx.stat_file(secret)
-    vault = bots.BotContext(bots.BOTS["vault"], receipt_sink=sink)
+    vault = bots.BotContext(bots.BOTS["vault"], receipt_sink=sink,
+                            sandbox_root=tmp_path)
     assert vault.stat_file(secret)["exists"] is True
     assert any(c["action"] == "bot_denied" for c in calls)
 
