@@ -24,6 +24,17 @@ and sends it out. Refinements folded in the same night:
   * The Aegis gate wraps dispatch. Auto-dispatch selects and prepares;
     it NEVER bypasses approvals for risky work (RISKY_TOOLS parity with
     app.py: fangs, antivirus, shell, web, composio).
+  * Approvals are server-side only (Big Chat P0-1, Dec 4 remediation):
+    risky dispatches are STAGED with an action fingerprint; execution
+    happens only through approve_staged() after an authenticated
+    approver consumes the staged record (single-use, 10-minute expiry,
+    fingerprint must match). No client-supplied flag can authorize
+    execution, and approval is never attributed to a hardcoded name.
+  * Fetches are redirect-aware and DNS-pinned (P0-2): every redirect
+    hop re-runs the egress guard, hostnames must resolve exclusively
+    to public addresses, and the connection goes to the validated
+    address — redirects and DNS rebinding cannot reach private
+    networks or localhost.
 
 Honesty rules (same as the rest of VektorCode): no mock functionality is
 described as real. When a capability is unavailable (no cascade keys, no
@@ -33,16 +44,21 @@ faking output.
 import ast
 import fnmatch
 import hashlib
+import http.client
+import ipaddress
 import json
 import os
 import re
+import secrets
+import socket
+import ssl
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urljoin, urlsplit
 
 from vektor_cloud import aegis as aegis_mod
 from vektor_cloud.aegis import aegis_gate, require_approval
@@ -52,6 +68,7 @@ from vektor_cloud.receipts import ReceiptLog, redact
 from vektor_cloud.sandbox import Sandbox
 from vektor_cloud.vektorbot_antivirus import Antivirus
 from vektor_cloud.vektorbot_fangs import VEKTOR_ALLOWLIST, FangsRunner
+from vektor_cloud.vektorbot_http import PinnedHTTPS
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -61,6 +78,18 @@ RISKY_TOOLS = frozenset({"fangs", "antivirus", "shell", "web", "composio"})
 
 MAX_OUTPUT_CHARS = 8000
 MAX_FETCH_BYTES = 2_000_000
+MAX_MCP_RESULT_CHARS = 20000
+MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# Directory names that hold key material. Any path with one of these
+# components is treated as secret-bearing (Big Chat P0-4).
+_SECRET_DIR_NAMES = frozenset({".ssh", ".aws", ".gnupg"})
+# Staged-approval lifetime — mirrors the shell approval TTL in app.py.
+STAGED_TTL_SECONDS = 600
+# Chat auto-dispatch only fires on confident routes; below this the
+# message is treated as conversation and nothing executes.
+CHAT_DISPATCH_MIN_CONFIDENCE = 0.6
 
 # Filenames that bear secrets. Only Vault may stat these (never read
 # contents); every other bot is denied outright. Matched case-insensitively
@@ -98,9 +127,64 @@ def sanitize_output(text, cap=MAX_OUTPUT_CHARS):
     return text
 
 
+def _sanitize_mcp_result(result):
+    """MCP tool results are untrusted external data. Serialize, strip
+    control sequences, scrub credential patterns, and cap size before
+    a bot (or a prompt, or a receipt) ever sees them."""
+    try:
+        text = json.dumps(result, default=str)
+    except (TypeError, ValueError):
+        text = str(result)
+    text = redact(sanitize_output(text, MAX_MCP_RESULT_CHARS))
+    try:
+        return json.loads(text)
+    except ValueError:
+        return {"ok": True, "result_text": text,
+                "note": "MCP result was truncated or unparseable; "
+                        "treated as untrusted text"}
+
+
+def _resolved(path) -> Path:
+    """Fully resolved path: ~ expanded, symlinks and .. collapsed.
+    Secret checks always run against the resolved form so alternate
+    spellings (relative, ~, ../, symlinks) cannot slip past (P0-4)."""
+    return Path(os.path.expanduser(str(path))).resolve()
+
+
+def _is_secret_resolved(p: Path) -> bool:
+    if _SECRET_NAME_RE.match(p.name):
+        return True
+    return any(part in _SECRET_DIR_NAMES for part in p.parts)
+
+
 def is_secret_path(path) -> bool:
-    """True when a path's filename looks secret-bearing."""
-    return bool(_SECRET_NAME_RE.match(Path(str(path)).name))
+    """True when a path looks secret-bearing — by its given name OR by
+    its fully resolved target (symlink/traversal safe)."""
+    given = Path(os.path.expanduser(str(path)))
+    if _SECRET_NAME_RE.match(given.name):
+        return True
+    if any(part in _SECRET_DIR_NAMES for part in given.parts):
+        return True
+    try:
+        return _is_secret_resolved(given.resolve())
+    except (OSError, RuntimeError):
+        return False
+
+
+def _redact_detail(detail):
+    """Scrub credential patterns out of a receipt detail before it is
+    stored. Receipts are an audit trail — a secret must never land in
+    one (Big Chat acceptance test 9)."""
+    try:
+        return json.loads(redact(json.dumps(detail, default=str)))
+    except (ValueError, TypeError):
+        return redact(str(detail))[:1000]
+
+
+def _default_resolver(host):
+    """All A/AAAA addresses for `host` (tests inject their own)."""
+    return sorted({item[4][0] for item in socket.getaddrinfo(
+        host, 443, type=socket.SOCK_STREAM)})
 
 
 def _extract_urls(text):
@@ -123,10 +207,16 @@ def _extract_path(text):
 
 
 def _default_receipt_sink(action, detail, sensitive=False, approved=False):
-    """Default receipts: the durable JSONL ReceiptLog (redacts secrets)."""
+    """Default receipts: the durable JSONL ReceiptLog (redacts secrets).
+
+    approved_by comes from the approval record's authenticated approver
+    (carried in detail["approver"]) — never a hardcoded name. An
+    approval is attributed only to the session that actually made it.
+    """
+    approver = detail.get("approver") if isinstance(detail, dict) else None
     entry = ReceiptLog().issue(
         action, {"allowed": True, "mode": "bot_dispatch"}, detail,
-        approved_by="wallace" if approved else None)
+        approved_by=approver if approved else None)
     return entry["id"]
 
 
@@ -176,13 +266,17 @@ class BotContext:
     Every denial is receipted before BotDenied is raised.
     """
 
-    def __init__(self, bot, *, task="", approved=False, store=None,
-                 memory=None, cascade=None, mcp_caller=None,
+    def __init__(self, bot, *, task="", approved=False, approver=None,
+                 store=None, memory=None, cascade=None, mcp_caller=None,
                  receipt_sink=None, sandbox_root=None, antivirus=None,
-                 fetcher=None):
+                 fetcher=None, resolver=None):
         self.bot = bot
         self.task = task
+        # `approved` is set ONLY by the staged-approval consumption
+        # path (approve_staged) — never from client input. `approver`
+        # is the authenticated session identity that approved.
         self.approved = approved
+        self.approver = approver
         self._store = store
         self._memory = memory
         self._cascade = cascade
@@ -191,11 +285,13 @@ class BotContext:
         self._sandbox_root = str(sandbox_root or REPO_ROOT)
         self._antivirus = antivirus
         self._fetcher = fetcher
+        self._resolver = resolver
         self.receipt_ids = []
 
     # -- receipts ---------------------------------------------------------
     def receipt(self, action, detail, sensitive=False, approved=False):
-        rid = self._receipt_sink(action, detail, sensitive, approved)
+        rid = self._receipt_sink(action, _redact_detail(detail),
+                                 sensitive, approved)
         if rid:
             self.receipt_ids.append(rid)
         return rid
@@ -273,71 +369,188 @@ class BotContext:
         is_write = any(m in name.upper() for m in _MCP_WRITE_MARKERS)
         if is_write and not self.approved:
             self._deny(f"mcp:{name}",
-                       "MCP write requires Wallace's approval")
+                       "MCP write requires an approved staged dispatch")
         caller = self._mcp_caller
         if caller is None:
             from vektor_cloud import composio_mcp
             caller = composio_mcp.call_tool
-        result = caller(name, arguments or {})
-        self.receipt("bot_mcp_call", {"bot": self.bot.id, "tool": name,
-                                      "write": is_write},
+        try:
+            result = caller(name, arguments or {})
+        except Exception as exc:  # noqa: BLE001 - MCP failure is data
+            self.receipt("bot_mcp_error",
+                         {"bot": self.bot.id, "tool": name,
+                          "error": f"{type(exc).__name__}: {exc}"[:300]},
+                         sensitive=True)
+            return {"ok": False,
+                    "error": redact(f"{type(exc).__name__}: {exc}")[:300]}
+        self.receipt("bot_mcp_call",
+                     {"bot": self.bot.id, "tool": name, "write": is_write,
+                      "approver": self.approver if self.approved else None},
                      sensitive=is_write, approved=self.approved)
-        return result
+        # MCP results are UNTRUSTED external data: size-capped,
+        # control-stripped, credential-scrubbed before any bot sees
+        # them. A malicious result cannot smuggle instructions or
+        # secrets into prompts, outputs, or receipts.
+        return _sanitize_mcp_result(result)
 
-    # -- network fetch (egress-guarded, scanned, data-only) ----------------
-    def fetch(self, url, timeout=20):
-        """Fetch a URL as UNTRUSTED data. guard_url first (allowlist is
-        law), body scanned by the antivirus chain before it is returned.
-        Content is data — it is never executed anywhere in this module."""
-        self._need_backend("network_egress")
-        guard_url(url)  # raises EgressBlocked outside the allowlist
+    # -- network fetch (redirect-aware, DNS-pinned, scanned, data-only) --
+    def _check_dns(self, host):
+        """Resolve `host` and verify EVERY address is public. Returns
+        the address to connect to. This is the DNS-rebinding defense:
+        an allowlisted hostname that resolves to a private, loopback,
+        link-local, or reserved address is refused before connecting.
+        The returned address is pinned into the connection, so the
+        address checked is the address connected to."""
+        resolver = self._resolver or _default_resolver
+        try:
+            addresses = resolver(host)
+        except (OSError, socket.gaierror) as exc:
+            raise EgressBlocked(
+                f"DNS resolution failed for {host}: {exc}") from exc
+        if not addresses:
+            raise EgressBlocked(f"DNS returned no addresses for {host}")
+        for ip in addresses:
+            if not ipaddress.ip_address(ip).is_global:
+                raise EgressBlocked(
+                    f"{host} resolves to non-public address {ip} — "
+                    f"refused (DNS-rebinding / SSRF defense)")
+        return addresses[0]
+
+    def _request_once(self, url, timeout, address):
+        """One HTTP request with NO redirect following. Returns
+        (status, headers, body). The real transport connects to the
+        DNS-validated address (PinnedHTTPS preserves TLS SNI/host)."""
         if self._fetcher is not None:
-            status, headers, body = self._fetcher(url)
+            return self._fetcher(url)
+        p = urlsplit(url)
+        host = (p.hostname or "").lower()
+        path = p.path or "/"
+        if p.query:
+            path += "?" + p.query
+        headers = {"User-Agent": "VektorCode-Bots/1.0",
+                   "Accept-Encoding": "identity"}
+        if host in _LOOPBACK_HOSTS:
+            port = p.port or (443 if p.scheme == "https" else 80)
+            if p.scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    "127.0.0.1", port, timeout=timeout,
+                    context=ssl.create_default_context())
+            else:
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", port, timeout=timeout)
         else:
-            req = Request(url, headers={"User-Agent": "VektorCode-Bots/1.0",
-                                        "Accept-Encoding": "identity"})
-            try:
-                with urlopen(req, timeout=timeout) as resp:
-                    status = resp.status
-                    headers = {k.lower(): v for k, v in resp.getheaders()}
-                    body = resp.read(MAX_FETCH_BYTES + 1)
-            except HTTPError as exc:
-                status, headers, body = exc.code, {}, b""
+            conn = PinnedHTTPS(host, address, timeout)
+        try:
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read(MAX_FETCH_BYTES + 1)
+            return (resp.status,
+                    {k.lower(): v for k, v in resp.getheaders()}, body)
+        finally:
+            conn.close()
+
+    def _fetch_following(self, url, timeout):
+        """GET with manual redirect following: EVERY hop re-runs the
+        egress guard and the DNS check, hops are capped, and a redirect
+        from a public host to a loopback host is refused outright.
+        Returns (status, headers, body, final_url, hops)."""
+        current = url
+        original_host = (urlsplit(url).hostname or "").lower()
+        for hop in range(MAX_REDIRECTS + 1):
+            p = guard_url(current)  # scheme/host/port/creds/fragment
+            host = (p.hostname or "").lower()
+            if host in _LOOPBACK_HOSTS:
+                if original_host not in _LOOPBACK_HOSTS:
+                    raise EgressBlocked(
+                        "redirect to loopback host refused "
+                        "(redirect-based SSRF defense)")
+                address = "127.0.0.1"
+            else:
+                address = self._check_dns(host)
+            status, headers, body = self._request_once(
+                current, timeout, address)
+            # Normalize header names: the real transport lowercases,
+            # injected fetchers may not.
+            headers = {str(k).lower(): v for k, v in headers.items()}
+            if status in _REDIRECT_STATUSES:
+                location = headers.get("location")
+                if not location:
+                    return status, headers, body, current, hop
+                if hop == MAX_REDIRECTS:
+                    raise EgressBlocked(
+                        f"too many redirects (>{MAX_REDIRECTS}) — refused")
+                current = urljoin(current, location)
+                continue
+            return status, headers, body, current, hop
+        raise EgressBlocked("redirect loop — refused")  # unreachable
+
+    def fetch(self, url, timeout=20):
+        """Fetch a URL as UNTRUSTED data. Every hop is egress-guarded
+        and DNS-checked (allowlist is law); the body is scanned by the
+        antivirus chain before it is returned. Content is data — it is
+        never executed anywhere in this module."""
+        self._need_backend("network_egress")
+        try:
+            status, headers, body, final_url, hops = self._fetch_following(
+                url, timeout)
+        except EgressBlocked as exc:
+            self.receipt("bot_egress_blocked",
+                         {"bot": self.bot.id, "url": url,
+                          "detail": str(exc)}, sensitive=True)
+            raise
         if len(body) > MAX_FETCH_BYTES:
-            return {"ok": False, "url": url, "status": status,
+            return {"ok": False, "url": url, "final_url": final_url,
+                    "status": status,
                     "error": "response exceeds size cap; discarded"}
         scan = scan_bytes(body, Path(url.split("?")[0]).name or "fetch.bin",
                           self.get_antivirus(), ctx=self)
         if not scan["clean"]:
-            return {"ok": False, "url": url, "status": status,
+            return {"ok": False, "url": url, "final_url": final_url,
+                    "status": status,
                     "quarantined": True, "scan": scan,
                     "error": "fetched content blocked by antivirus scan"}
         text = body.decode("utf-8", "replace")
-        return {"ok": True, "url": url, "status": status,
+        return {"ok": True, "url": url, "final_url": final_url,
+                "redirects": hops, "status": status,
                 "headers": headers, "text": sanitize_output(text, 60000),
                 "scan": scan, "content_trust": "untrusted_external_data"}
 
     def http_status(self, url, timeout=15):
-        """Status-only probe (Proof/Medic). No body is kept or used."""
+        """Status-only probe (Proof/Medic). Redirects are followed with
+        the same per-hop guards; no body is kept or used."""
         self._need_backend("network_egress")
-        guard_url(url)
-        if self._fetcher is not None:
-            status, _headers, _body = self._fetcher(url)
-            return {"url": url, "status": status}
-        req = Request(url, headers={"User-Agent": "VektorCode-Bots/1.0"},
-                      method="GET")
         try:
-            with urlopen(req, timeout=timeout) as resp:
-                resp.read(1024)
-                return {"url": url, "status": resp.status}
-        except HTTPError as exc:
-            return {"url": url, "status": exc.code}
+            status, _headers, _body, final_url, _hops = \
+                self._fetch_following(url, timeout)
+        except EgressBlocked as exc:
+            self.receipt("bot_egress_blocked",
+                         {"bot": self.bot.id, "url": url,
+                          "detail": str(exc)}, sensitive=True)
+            raise
+        return {"url": url, "status": status, "final_url": final_url}
 
     # -- filesystem (secret guard; Vault metadata-only) --------------------
+    def _guard_fs_path(self, path, what):
+        """Resolve a path and apply the secret-file rule (P0-4):
+        secret-bearing targets (by given name OR resolved target,
+        symlinks/traversal/~/alternate forms included) are denied to
+        every bot for contents, and for metadata to every bot except
+        Vault. Returns the resolved Path."""
+        resolved = _resolved(path)
+        if _is_secret_resolved(resolved) or is_secret_path(path):
+            if what == "stat" and self.bot.id == "vault":
+                return resolved
+            self._deny(f"{what}:{path}",
+                       "secret-bearing file; only Vault may stat "
+                       "secret files (metadata only), and no bot "
+                       "reads secret contents")
+        return resolved
+
     def stat_file(self, path):
-        """Metadata only: existence, size, permissions, mtime. The one
-        filesystem op allowed on secret-bearing files (Vault's lane)."""
-        p = Path(os.path.expanduser(str(path)))
+        """Metadata only: existence, size, permissions, mtime. On
+        secret-bearing files this is Vault's lane alone."""
+        self._need_backend("filesystem_read")
+        p = self._guard_fs_path(path, "stat")
         try:
             st = p.stat()
         except OSError:
@@ -347,20 +560,79 @@ class BotContext:
                 "is_dir": p.is_dir()}
 
     def read_file(self, path, max_chars=20000):
-        """Read a NON-secret file. Secret-bearing files are denied to
-        every bot including Vault (Vault uses stat_file only)."""
+        """Read a NON-secret file (sanitized). Secret-bearing files are
+        denied to every bot including Vault."""
         self._need_backend("filesystem_read")
-        if is_secret_path(path):
-            self._deny(f"read_file:{path}",
-                       "secret-bearing file; contents are never read by bots")
-        p = Path(os.path.expanduser(str(path)))
+        p = self._guard_fs_path(path, "read_file")
         return sanitize_output(p.read_text(encoding="utf-8",
                                            errors="replace"), max_chars)
 
+    def read_source(self, path, max_chars=1_000_000):
+        """Raw source read for Lens's AST audit (faithful text, no
+        sanitizing — findings never include secret values). Same
+        secret guard as read_file."""
+        self._need_backend("filesystem_read")
+        p = self._guard_fs_path(path, "read_source")
+        text = p.read_text(encoding="utf-8", errors="replace")
+        return text[:max_chars]
+
+    def hash_file(self, path):
+        """sha256 of a NON-secret file (Proof's evidence). Hashing a
+        secret file would read its contents — denied to every bot."""
+        self._need_backend("filesystem_read")
+        p = self._guard_fs_path(path, "hash_file")
+        digest = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def walk_files(self, root, cap=5000):
+        """List files under root (names only — contents still go
+        through read_file/read_source/hash_file guards). Symlinked
+        directories are never followed. Secret directories (.ssh,
+        .aws, .gnupg) are skipped for every bot except Vault, whose
+        lane is mapping them (metadata only)."""
+        self._need_backend("filesystem_read")
+        root = Path(os.path.expanduser(str(root)))
+        out = []
+        if root.is_file():
+            return [root]
+        if not root.is_dir():
+            return out
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames
+                           if d not in _SKIP_DIRS
+                           and (self.bot.id == "vault"
+                                or d not in _SECRET_DIR_NAMES)]
+            for fn in filenames:
+                out.append(Path(dirpath) / fn)
+                if len(out) >= cap:
+                    return out
+        return out
+
+    def list_processes(self):
+        """Fixed-argv process listing (Watchtower). No shell, no
+        caller-controlled arguments — the one justified direct
+        subprocess in the bot layer, kept read-only."""
+        self._need_backend("filesystem_read")
+        r = subprocess.run(["ps", "-eo", "pid,comm,etime"],
+                           capture_output=True, text=True, timeout=20)
+        procs = []
+        for line in r.stdout.splitlines()[1:]:
+            parts = line.split(None, 2)
+            if len(parts) == 3:
+                procs.append({"pid": parts[0], "comm": parts[1],
+                              "etime": parts[2]})
+        return procs
+
     # -- sandbox (jailed subprocess; env scrubbed by Sandbox) --------------
-    def run_sandbox(self, argv, timeout=300):
+    def get_sandbox(self):
         self._need_backend("sandbox")
-        return Sandbox(self._sandbox_root).run(list(argv), timeout=timeout)
+        return Sandbox(self._sandbox_root)
+
+    def run_sandbox(self, argv, timeout=300):
+        return self.get_sandbox().run(list(argv), timeout=timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -400,6 +672,13 @@ def work_antivirus(ctx, task, params):
     target = (params.get("path") or _extract_path(task)
               or str(REPO_ROOT))
     target = os.path.expanduser(str(target))
+    if Path(target).is_file() and is_secret_path(target):
+        # A directory scan is the AV machinery's job (hashes/reasons
+        # only, never contents in findings); a direct secret-file
+        # target is denied — Vault owns secret metadata.
+        ctx._deny(f"antivirus:{target}",
+                  "secret-bearing file target; Vault maps secret "
+                  "metadata, bots never open secret files")
     av = ctx.get_antivirus()
     report = av.scan(target)
     findings = report.get("findings", [])
@@ -438,6 +717,10 @@ def work_aegis(ctx, task, params):
                 "findings": findings[:40]}
     if path:
         ctx.tool("antivirus")
+        if is_secret_path(path):
+            ctx._deny(f"scan_file:{path}",
+                      "secret-bearing file; Aegis does not scan secret "
+                      "files — Vault maps their metadata only")
         report = aegis_mod.scan_file(os.path.expanduser(str(path)))
         return {"status": "completed",
                 "summary": f"Aegis file scan of {path}: "
@@ -477,15 +760,11 @@ def work_vault(ctx, task, params):
         str(params.get("path") or _extract_path(task) or REPO_ROOT)))
     found = []
     if root.is_dir():
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
-            for fn in filenames:
-                if _SECRET_NAME_RE.match(fn):
-                    found.append(ctx.stat_file(Path(dirpath) / fn))
-                    if len(found) >= 200:
-                        break
-            if len(found) >= 200:
-                break
+        for fp in ctx.walk_files(root):
+            if _SECRET_NAME_RE.match(fp.name):
+                found.append(ctx.stat_file(fp))
+                if len(found) >= 200:
+                    break
     elif root.is_file() and _SECRET_NAME_RE.match(root.name):
         found.append(ctx.stat_file(root))
     loose = [f for f in found
@@ -575,21 +854,20 @@ def work_lens(ctx, task, params):
     ctx.tool("ast_audit")
     target = Path(os.path.expanduser(
         str(params.get("path") or _extract_path(task) or REPO_ROOT)))
-    files = []
     if target.is_dir():
-        for dirpath, dirnames, filenames in os.walk(target):
-            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
-            files.extend(Path(dirpath) / f for f in filenames
-                         if f.endswith(".py"))
+        files = [f for f in ctx.walk_files(target)
+                 if f.name.endswith(".py")]
     elif target.is_file():
         files = [target]
+    else:
+        files = []
     findings = []
     for f in sorted(files)[:200]:
-        if is_secret_path(f):
-            continue
         try:
-            source = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            # Guarded read: secret targets (incl. symlinks resolving
+            # to secret files) are denied + receipted, never read.
+            source = ctx.read_source(f)
+        except (BotDenied, OSError):
             continue
         findings.extend(_audit_source(source, str(f)))
     findings.sort(key=lambda x: (x["file"], x["line"]))
@@ -607,11 +885,26 @@ def work_proof(ctx, task, params):
     evidence = []
     for p in params.get("paths", []) or []:
         pp = Path(os.path.expanduser(str(p)))
-        if pp.is_file():
-            digest = hashlib.sha256(pp.read_bytes()).hexdigest()
+        try:
+            meta = ctx.stat_file(pp)
+        except BotDenied:
+            evidence.append({"kind": "file_hash", "label": "FAILED",
+                             "path": str(pp),
+                             "detail": "secret-bearing file; Proof does "
+                                       "not hash secret contents"})
+            continue
+        if meta.get("exists") and not meta.get("is_dir"):
+            try:
+                digest = ctx.hash_file(pp)
+            except BotDenied:
+                evidence.append({"kind": "file_hash", "label": "FAILED",
+                                 "path": str(pp),
+                                 "detail": "secret-bearing file; Proof "
+                                           "does not hash secret contents"})
+                continue
             evidence.append({"kind": "file_hash", "label": "VERIFIED",
                              "path": str(pp), "sha256": digest,
-                             "size": pp.stat().st_size})
+                             "size": meta["size"]})
         else:
             evidence.append({"kind": "file_hash", "label": "FAILED",
                              "path": str(pp), "detail": "not a file"})
@@ -663,7 +956,7 @@ def work_proof(ctx, task, params):
 def work_verdict(ctx, task, params):
     ctx.tool("test_runner")
     from vektor_cloud.verify import Verifier
-    sandbox = Sandbox(ctx._sandbox_root)
+    sandbox = ctx.get_sandbox()
     verdict = Verifier().verify_tests(sandbox)
     detail = ""
     for check in verdict.get("checks", []):
@@ -695,15 +988,8 @@ def work_verdict(ctx, task, params):
 
 def work_watchtower(ctx, task, params):
     ctx.tool("process_read")
-    procs = []
     try:
-        r = subprocess.run(["ps", "-eo", "pid,comm,etime"],
-                           capture_output=True, text=True, timeout=20)
-        for line in r.stdout.splitlines()[1:]:
-            parts = line.split(None, 2)
-            if len(parts) == 3:
-                procs.append({"pid": parts[0], "comm": parts[1],
-                              "etime": parts[2]})
+        procs = ctx.list_processes()
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"status": "failed",
                 "summary": f"Watchtower could not list processes: {exc}"}
@@ -713,16 +999,13 @@ def work_watchtower(ctx, task, params):
     cutoff = time.time() - hours * 3600
     recent = []
     if watch_dir.is_dir():
-        for dirpath, dirnames, filenames in os.walk(watch_dir):
-            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
-            for fn in filenames:
-                fp = Path(dirpath) / fn
-                try:
-                    mt = fp.stat().st_mtime
-                except OSError:
-                    continue
-                if mt >= cutoff:
-                    recent.append({"path": str(fp), "mtime": int(mt)})
+        for fp in ctx.walk_files(watch_dir):
+            try:
+                meta = ctx.stat_file(fp)
+            except BotDenied:
+                continue  # secret file: Watchtower gets no metadata
+            if meta.get("exists") and meta["mtime"] >= cutoff:
+                recent.append({"path": str(fp), "mtime": meta["mtime"]})
     recent.sort(key=lambda x: -x["mtime"])
     expected = params.get("expected_processes") or []
     running = {p["comm"] for p in procs}
@@ -1664,29 +1947,116 @@ def classify_for_chat(task_text):
 
 
 # ---------------------------------------------------------------------------
-# Dispatch
+# Staged approvals (Big Chat P0-1) + dispatch
+#
+# Approval is server-side state, never a client flag. A risky dispatch
+# is STAGED as a record binding the exact task + bot + params under a
+# sha256 action fingerprint. Execution happens only in
+# approve_staged(), which consumes the record atomically (single-use),
+# verifies expiry + fingerprint, and records the authenticated
+# approver. There is no parameter anywhere in this module by which a
+# caller can assert its own approval.
 # ---------------------------------------------------------------------------
+
+_STAGED = {}
+_STAGED_LOCK = threading.Lock()
+
+
+def _fingerprint(task, bot_id, params):
+    """sha256 over the canonical action: task + bot + params. Any
+    alteration of the staged action changes the fingerprint."""
+    canonical = json.dumps(
+        {"task": str(task), "bot": bot_id, "params": params or {}},
+        sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _stage(task, bot, params, route, gate):
+    staged_id = "stg-" + secrets.token_hex(8)
+    now = time.time()
+    record = {"id": staged_id, "task": str(task), "bot": bot.id,
+              "params": params or {},
+              "fingerprint": _fingerprint(task, bot.id, params),
+              "route": route, "gate": gate, "created": now,
+              "expires": now + STAGED_TTL_SECONDS,
+              "approved": False, "approver": None, "used": False}
+    with _STAGED_LOCK:
+        _STAGED[staged_id] = record
+    return record
+
+
+def list_staged():
+    """Pending staged dispatches (for the approval UI). Task text is
+    truncated and redacted; params are never echoed."""
+    now = time.time()
+    with _STAGED_LOCK:
+        return [{"id": r["id"], "bot": r["bot"],
+                 "task": redact(r["task"])[:200],
+                 "fingerprint": r["fingerprint"],
+                 "created": r["created"], "expires": r["expires"],
+                 "approved": r["approved"], "approver": r["approver"],
+                 "used": r["used"], "expired": now > r["expires"]}
+                for r in _STAGED.values()]
+
 
 def _risk_num(bot):
     return {"low": 2, "medium": 4, "high": 7}.get(bot.risk, 3)
 
 
-def dispatch(task, *, bot_id=None, approved=False, params=None,
+def _execute(task, bot, params, route, gate, *, approved, approver,
+             sink, store=None, memory=None, cascade=None,
+             mcp_caller=None, sandbox_root=None, antivirus=None,
+             fetcher=None, resolver=None):
+    """Run one bot's real work under a BotContext. `approved` is True
+    only when executing a consumed staged approval."""
+    ctx = BotContext(bot, task=str(task), approved=approved,
+                     approver=approver, store=store, memory=memory,
+                     cascade=cascade, mcp_caller=mcp_caller,
+                     receipt_sink=sink, sandbox_root=sandbox_root,
+                     antivirus=antivirus, fetcher=fetcher,
+                     resolver=resolver)
+    try:
+        result = bot.work(ctx, str(task), params)
+        if not isinstance(result, dict):
+            result = {"status": "completed", "summary": str(result)}
+    except BotDenied as exc:
+        result = {"status": "denied", "summary": str(exc)}
+    except Exception as exc:  # noqa: BLE001 - honest failure, receipted
+        result = {"status": "failed",
+                  "summary": redact(f"{type(exc).__name__}: {exc}")[:300]}
+    if isinstance(result.get("summary"), str):
+        result["summary"] = sanitize_output(result["summary"])
+    rid = sink("bot_dispatch",
+               _redact_detail({"bot": bot.id, "route": route,
+                               "status": result.get("status"),
+                               "task": str(task)[:200],
+                               "approver": approver if approved else None}),
+               bot.risk == "high", approved)
+    receipts = [rid] + [r for r in ctx.receipt_ids if r != rid]
+    return {"status": result.get("status", "completed"), "bot": bot.id,
+            "bot_name": bot.name, "route": route, "gate": gate,
+            "result": result, "receipts": receipts, "executed": True,
+            "approved": approved,
+            "approver": approver if approved else None}
+
+
+def dispatch(task, *, bot_id=None, params=None,
              store=None, memory=None, cascade=None, mcp_caller=None,
              receipt_sink=None, sandbox_root=None, antivirus=None,
-             fetcher=None, use_cascade_classify=True):
+             fetcher=None, resolver=None, use_cascade_classify=True):
     """Send a task out to the right bot and run its real work.
 
-    Auto-dispatch selects and prepares; risky bots are STAGED for
-    Wallace's approval unless approved=True (the API layer additionally
-    requires auth). The Aegis gate wraps every dispatch. Returns
-    {status, bot, result, receipts, ...}.
+    Auto-dispatch selects and prepares. Bots that require approval
+    are STAGED (see _stage) and execute nothing — there is deliberately
+    no `approved` parameter: approval exists only as server-side
+    staged state consumed by approve_staged(). The Aegis gate wraps
+    every dispatch. Returns {status, bot, result, receipts, ...}.
     """
     params = params or {}
     sink = receipt_sink or _default_receipt_sink
 
     def _receipt(action, detail, sensitive=False, appr=False):
-        return sink(action, detail, sensitive, appr)
+        return sink(action, _redact_detail(detail), sensitive, appr)
 
     if kill_on():
         rid = _receipt("bot_dispatch_refused",
@@ -1734,40 +2104,145 @@ def dispatch(task, *, bot_id=None, approved=False, params=None,
                 "bot": bot.id, "route": route, "gate": gate,
                 "result": None, "receipts": [rid], "executed": False}
 
-    if bot.requires_approval and not approved:
+    if bot.requires_approval:
+        record = _stage(task, bot, params, route, gate)
         staged = require_approval(f"bot_dispatch:{bot.id}", _risk_num(bot))
         rid = _receipt("bot_dispatch_staged",
                        {"bot": bot.id, "route": route,
-                        "task": str(task)[:200]}, sensitive=True)
+                        "task": str(task)[:200],
+                        "staged_id": record["id"],
+                        "fingerprint": record["fingerprint"]},
+                       sensitive=True)
         return {"status": "staged_for_approval", "bot": bot.id,
                 "bot_name": bot.name, "route": route, "gate": gate,
-                "approval": staged, "result": None, "receipts": [rid],
-                "executed": False}
+                "staged_id": record["id"],
+                "fingerprint": record["fingerprint"],
+                "expires": record["expires"],
+                "approval": {**staged, "staged_id": record["id"],
+                             "fingerprint": record["fingerprint"],
+                             "expires": record["expires"]},
+                "result": None, "receipts": [rid], "executed": False}
 
-    ctx = BotContext(bot, task=str(task), approved=approved, store=store,
-                     memory=memory, cascade=cascade, mcp_caller=mcp_caller,
-                     receipt_sink=sink, sandbox_root=sandbox_root,
-                     antivirus=antivirus, fetcher=fetcher)
-    try:
-        result = bot.work(ctx, str(task), params)
-        if not isinstance(result, dict):
-            result = {"status": "completed", "summary": str(result)}
-    except BotDenied as exc:
-        result = {"status": "denied", "summary": str(exc)}
-    except Exception as exc:  # noqa: BLE001 - honest failure, receipted
-        result = {"status": "failed",
-                  "summary": f"{type(exc).__name__}: {exc}"[:300]}
-    if isinstance(result.get("summary"), str):
-        result["summary"] = sanitize_output(result["summary"])
-    rid = _receipt("bot_dispatch",
-                   {"bot": bot.id, "route": route,
-                    "status": result.get("status"),
-                    "task": str(task)[:200]},
-                   sensitive=bot.risk == "high", appr=approved)
-    receipts = [rid] + [r for r in ctx.receipt_ids if r != rid]
-    return {"status": result.get("status", "completed"), "bot": bot.id,
-            "bot_name": bot.name, "route": route, "gate": gate,
-            "result": result, "receipts": receipts, "executed": True}
+    return _execute(task, bot, params, route, gate, approved=False,
+                    approver=None, sink=sink, store=store, memory=memory,
+                    cascade=cascade, mcp_caller=mcp_caller,
+                    sandbox_root=sandbox_root, antivirus=antivirus,
+                    fetcher=fetcher, resolver=resolver)
+
+
+def approve_staged(staged_id, approver, *, store=None, memory=None,
+                   cascade=None, mcp_caller=None, receipt_sink=None,
+                   sandbox_root=None, antivirus=None, fetcher=None,
+                   resolver=None):
+    """Approve AND execute one staged dispatch (Big Chat P0-1).
+
+    `approver` is the authenticated session identity, supplied by the
+    API layer from the session — never from client fields. The record
+    is consumed atomically under the lock (single-use): unknown, used,
+    expired, or fingerprint-mismatched records are refused and
+    receipted, and nothing executes. On success the exact staged
+    task/bot/params run with the approver recorded in receipts.
+    """
+    sink = receipt_sink or _default_receipt_sink
+
+    def _receipt(action, detail, sensitive=False, appr=False):
+        return sink(action, _redact_detail(detail), sensitive, appr)
+
+    def _refuse(reason, http_status):
+        rid = _receipt("bot_approval_refused",
+                       {"staged_id": staged_id, "reason": reason,
+                        "approver": approver}, sensitive=True)
+        return {"status": "refused", "reason": reason, "ok": False,
+                "http_status": http_status, "bot": None, "result": None,
+                "receipts": [rid], "executed": False}
+
+    if not approver or not isinstance(approver, str):
+        return _refuse("approver identity is required", 401)
+    if kill_on():
+        return _refuse("kill_switch_on", 423)
+
+    with _STAGED_LOCK:
+        record = _STAGED.get(staged_id)
+        if record is None:
+            return _refuse("unknown staged_id", 404)
+        if record["used"]:
+            return _refuse("staged approval already used (single-use)",
+                           409)
+        if time.time() > record["expires"]:
+            return _refuse("staged approval expired (10 minutes)", 410)
+        if _fingerprint(record["task"], record["bot"],
+                        record["params"]) != record["fingerprint"]:
+            return _refuse("action fingerprint mismatch — staged action "
+                           "was altered", 409)
+        record["approved"] = True
+        record["approver"] = approver
+        record["used"] = True
+        task, bot_id, params = (record["task"], record["bot"],
+                                record["params"])
+        route, gate = record["route"], record["gate"]
+        fingerprint = record["fingerprint"]
+
+    bot = BOTS[bot_id]
+    # Re-check the gate at execution time (kill switch / policy may
+    # have changed since staging).
+    gate = aegis_gate(f"bot_dispatch:{bot.id}", _risk_num(bot))
+    if not gate["allowed"]:
+        rid = _receipt("bot_approval_refused",
+                       {"staged_id": staged_id, "bot": bot.id,
+                        "reason": "aegis gate blocked at execution",
+                        "gate": gate, "approver": approver},
+                       sensitive=True)
+        return {"status": "refused", "reason": "aegis gate blocked",
+                "ok": False, "http_status": 403, "bot": bot.id,
+                "result": None, "receipts": [rid], "executed": False}
+
+    rid = _receipt("bot_approved",
+                   {"staged_id": staged_id, "bot": bot.id,
+                    "fingerprint": fingerprint, "approver": approver},
+                   sensitive=True, appr=True)
+    result = _execute(task, bot, params, route, gate, approved=True,
+                      approver=approver, sink=sink, store=store,
+                      memory=memory, cascade=cascade,
+                      mcp_caller=mcp_caller, sandbox_root=sandbox_root,
+                      antivirus=antivirus, fetcher=fetcher,
+                      resolver=resolver)
+    result["ok"] = True
+    result["staged_id"] = staged_id
+    result["fingerprint"] = fingerprint
+    result["receipts"] = [rid] + result["receipts"]
+    return result
+
+
+def chat_dispatch(task_text, *, store=None, memory=None, cascade=None,
+                  mcp_caller=None, receipt_sink=None, sandbox_root=None,
+                  antivirus=None, fetcher=None, resolver=None):
+    """Chat-path dispatch (Big Chat P0-3): a chat message that is a
+    task for a bot actually runs that bot (safe bots) or stages it
+    (approval bots); pure conversation executes nothing. Returns the
+    bot_dispatch dict for the chat response, with honest status:
+    executed / staged_for_approval / no_route / refused."""
+    route = classify(task_text)  # deterministic; no extra model call
+    base = {"bot": route["bot"], "reason": route["reason"],
+            "confidence": route["confidence"]}
+    if not route["bot"] or route["confidence"] < CHAT_DISPATCH_MIN_CONFIDENCE:
+        return {**base, "status": "no_route", "executed": False}
+    result = dispatch(task_text, bot_id=route["bot"], params={},
+                      store=store, memory=memory, cascade=cascade,
+                      mcp_caller=mcp_caller, receipt_sink=receipt_sink,
+                      sandbox_root=sandbox_root, antivirus=antivirus,
+                      fetcher=fetcher, resolver=resolver,
+                      use_cascade_classify=False)
+    out = {**base, "status": result["status"],
+           "executed": result["executed"],
+           "receipts": result.get("receipts", [])}
+    if result["status"] == "staged_for_approval":
+        out["staged_id"] = result.get("staged_id")
+        out["fingerprint"] = result.get("fingerprint")
+        out["expires"] = result.get("expires")
+    if result.get("result"):
+        out["result"] = result["result"]
+        out["result_summary"] = result["result"].get("summary", "")
+    return out
 
 
 # ---------------------------------------------------------------------------

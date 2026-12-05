@@ -993,6 +993,27 @@ def require_auth(handler):
             return verify_auth_token(part[len(AUTH_COOKIE) + 1:])
     return False
 
+
+def _approver_identity(handler):
+    """Approver identity for staged bot approvals — derived ONLY from
+    the authenticated session, never from client-supplied fields and
+    never a hardcoded name (Big Chat P0-1). A valid vc_auth session is
+    identified by a hash prefix of its token; when auth is disabled
+    (no tool password configured, local dev) the identity says so.
+    Returns None when a password is configured but no valid session
+    is present (require_auth would already have refused)."""
+    cookie = handler.headers.get("Cookie", "") or ""
+    for part in cookie.split(";"):
+        part = part.strip()
+        if part.startswith(AUTH_COOKIE + "="):
+            token = part[len(AUTH_COOKIE) + 1:]
+            if verify_auth_token(token):
+                digest = hashlib.sha256(token.encode()).hexdigest()[:12]
+                return f"vc-auth:{digest}"
+    if not os.environ.get("VEKTORCODE_TOOL_PASSWORD"):
+        return "local-dev-no-auth"
+    return None
+
 def append_shared_file(path, heading, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
@@ -1729,13 +1750,34 @@ class Handler(BaseHTTPRequestHandler):
             candidates.append((fpid, fentry[1], fmodel,
                                _provider_endpoint(self, fpid), fkeys, frotate))
 
-        # Bot auto-dispatch: classify the incoming user message so the
-        # response names the bot this task belongs to. Deterministic
-        # (no extra model call); chat behavior otherwise unchanged.
+        # Bot auto-dispatch (Big Chat P0-3): a chat message that is a
+        # task for a bot actually runs that bot — safe bots execute,
+        # approval bots are staged, pure conversation executes
+        # nothing. The real bot result (or honest staged status) is
+        # grounded into the model context and returned in the
+        # response's bot_dispatch field. Classification stays
+        # deterministic (no extra model call for routing).
         last_user = next((m.get("content", "") for m in reversed(messages)
                           if m.get("role") == "user"), "")
-        bot_dispatch = bot_system.classify_for_chat(
-            last_user if isinstance(last_user, str) else "")
+        bot_dispatch = bot_system.chat_dispatch(
+            last_user if isinstance(last_user, str) else "",
+            store=store(), receipt_sink=receipt)
+        if bot_dispatch.get("executed"):
+            llm_messages.append({
+                "role": "system",
+                "content": (
+                    f"[Bot {bot_dispatch['bot']} ran for this message "
+                    f"and returned: {bot_dispatch.get('result_summary', '')} "
+                    f"Present this real result honestly; do not invent "
+                    f"beyond it.]")})
+        elif bot_dispatch.get("status") == "staged_for_approval":
+            llm_messages.append({
+                "role": "system",
+                "content": (
+                    f"[Bot {bot_dispatch['bot']} task was STAGED for "
+                    f"approval (staged_id {bot_dispatch.get('staged_id')}); "
+                    f"it has NOT run. Tell Wallace it awaits his "
+                    f"approval; never claim it executed.]")})
 
         if data.get("stream"):
             self._chat_stream(sid, candidates, llm_messages, skill_slug, bot_dispatch)
@@ -2078,6 +2120,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(mcp_status(server=server, force=force)); return
         if self.path == "/api/bots":
             self.send_json(bot_system.roster()); return
+        if self.path == "/api/bots/staged":
+            # Pending staged bot dispatches awaiting approval.
+            # Authenticated only — staged tasks are operational data.
+            if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            self.send_json({"ok": True,
+                            "staged": bot_system.list_staged()}); return
         if self.path == "/api/mcp/servers":
             if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
             self.send_json({"ok": True, "servers": store().mcp_server_list()}); return
@@ -2278,12 +2326,31 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(task, str) or not task.strip() or len(task) > 4000:
                 self.send_json({"ok": False, "error": "task must be 1-4000 characters", "retryable": False}, 400); return
             params = data.get("params")
+            # NOTE (Big Chat P0-1): any client-supplied "approved" field
+            # is ignored entirely — approval exists only as server-side
+            # staged state consumed via POST /api/bots/approve.
             result = bot_system.dispatch(
                 task.strip(), bot_id=data.get("bot"),
-                approved=bool(data.get("approved")),
                 params=params if isinstance(params, dict) else {},
                 store=store(), receipt_sink=receipt)
             self.send_json(result); return
+        if path == "/api/bots/approve":
+            # Approve AND execute one staged bot dispatch. Authenticated
+            # session only; the approver identity comes from the
+            # session, never from the request body. Single-use,
+            # fingerprint-bound, 10-minute expiry (bots.approve_staged).
+            if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            if self.setting("kill_switch", False):
+                self.send_json({"ok": False, "error": "Kill switch is active", "retryable": False}, 423); return
+            staged_id = data.get("staged_id", "")
+            if not isinstance(staged_id, str) or not staged_id:
+                self.send_json({"ok": False, "error": "staged_id is required", "retryable": False}, 400); return
+            approver = _approver_identity(self)
+            if approver is None:
+                self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            result = bot_system.approve_staged(
+                staged_id, approver, store=store(), receipt_sink=receipt)
+            self.send_json(result, result.get("http_status", 200)); return
         if path == "/api/voice/token":
             self.voice_token(data); return
         if path == "/api/web-search":
