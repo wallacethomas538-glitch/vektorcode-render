@@ -8,6 +8,7 @@ import re
 from urllib.error import HTTPError, URLError
 from pathlib import Path
 
+from vektor_cloud import bots as bot_system
 from vektor_cloud import composio_mcp, mcp_client
 from vektor_cloud.aegis import aegis_gate
 from vektor_cloud.sandbox import DEFAULT_TIMEOUT as SANDBOX_TIMEOUT, Sandbox
@@ -1575,7 +1576,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
         self.wfile.flush()
 
-    def _finish_stream(self, sid, provider, model, message, tools_used, started):
+    def _finish_stream(self, sid, provider, model, message, tools_used, started,
+                       bot_dispatch=None):
         """Persist the streamed reply, log the receipt, emit the done event."""
         latency = round((time.time() - started) * 1000)
         store().add_message(sid, "assistant", message, model, provider)
@@ -1584,7 +1586,8 @@ class Handler(BaseHTTPRequestHandler):
         self._sse({"type": "done", "ok": True, "message": message,
                    "model": model, "provider": provider,
                    "latency_ms": latency, "session_id": sid,
-                   "tools_used": tools_used})
+                   "tools_used": tools_used,
+                   "bot_dispatch": bot_dispatch})
 
     def chat(self, data):
         if self.setting("kill_switch", False):
@@ -1726,12 +1729,20 @@ class Handler(BaseHTTPRequestHandler):
             candidates.append((fpid, fentry[1], fmodel,
                                _provider_endpoint(self, fpid), fkeys, frotate))
 
-        if data.get("stream"):
-            self._chat_stream(sid, candidates, llm_messages, skill_slug)
-            return
-        self._chat_once(sid, candidates, llm_messages, skill_slug)
+        # Bot auto-dispatch: classify the incoming user message so the
+        # response names the bot this task belongs to. Deterministic
+        # (no extra model call); chat behavior otherwise unchanged.
+        last_user = next((m.get("content", "") for m in reversed(messages)
+                          if m.get("role") == "user"), "")
+        bot_dispatch = bot_system.classify_for_chat(
+            last_user if isinstance(last_user, str) else "")
 
-    def _chat_once(self, sid, candidates, llm_messages, skill_slug=None):
+        if data.get("stream"):
+            self._chat_stream(sid, candidates, llm_messages, skill_slug, bot_dispatch)
+            return
+        self._chat_once(sid, candidates, llm_messages, skill_slug, bot_dispatch)
+
+    def _chat_once(self, sid, candidates, llm_messages, skill_slug=None, bot_dispatch=None):
         """Non-streaming chat: try each candidate provider in order.
 
         Within a provider, rotate through its key pool on
@@ -1765,7 +1776,7 @@ class Handler(BaseHTTPRequestHandler):
                     latency = round((time.time() - started) * 1000)
                     store().add_message(sid, "assistant", message, model, provider)
                     receipt("vektor_chat", {"provider": provider, "model": model, "latency_ms": latency, "attempt": attempt + 1})
-                    self.send_json({"ok": True, "message": message, "model": model, "provider": provider, "latency_ms": latency, "session_id": sid, "tools_used": tools_used})
+                    self.send_json({"ok": True, "message": message, "model": model, "provider": provider, "latency_ms": latency, "session_id": sid, "tools_used": tools_used, "bot_dispatch": bot_dispatch})
                     return
                 except EgressBlocked as exc:
                     self.send_json({"ok": False, "error": "Egress blocked: " + str(exc)[:200], "retryable": False, "session_id": sid}, 502); return
@@ -1785,7 +1796,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "LLM unavailable: " + str(exc)[:240], "retryable": True, "session_id": sid}, 502); return
         self.send_json({"ok": False, "error": last_error, "retryable": True, "session_id": sid, "attempts": attempt_errors}, last_status)
 
-    def _chat_stream(self, sid, candidates, llm_messages, skill_slug=None):
+    def _chat_stream(self, sid, candidates, llm_messages, skill_slug=None, bot_dispatch=None):
         """Streaming chat: SSE tokens, with a full-reply fallback.
 
         Tries each candidate provider in order (same fallback as
@@ -1851,7 +1862,7 @@ class Handler(BaseHTTPRequestHandler):
                             message, tools_used = self._resolve_tools(result, endpoint, headers, model, llm_messages, sid, skill_slug)
                             if isinstance(message, str) and message.strip():
                                 self._sse({"type": "delta", "content": message})
-                                self._finish_stream(sid, provider, model, message, tools_used, started)
+                                self._finish_stream(sid, provider, model, message, tools_used, started, bot_dispatch)
                             else:
                                 self._sse({"type": "error", "ok": False, "error": "Provider returned an empty reply", "retryable": True, "session_id": sid})
                             return
@@ -1885,7 +1896,7 @@ class Handler(BaseHTTPRequestHandler):
                             message, tools_used = self._resolve_tools(result, endpoint, headers, model, llm_messages, sid, skill_slug)
                             if isinstance(message, str) and message.strip():
                                 self._sse({"type": "delta", "content": message})
-                                self._finish_stream(sid, provider, model, message, tools_used, started)
+                                self._finish_stream(sid, provider, model, message, tools_used, started, bot_dispatch)
                             else:
                                 self._sse({"type": "error", "ok": False, "error": "Provider returned an empty reply", "retryable": True, "session_id": sid})
                             return
@@ -1893,7 +1904,7 @@ class Handler(BaseHTTPRequestHandler):
                         if not message.strip():
                             self._sse({"type": "error", "ok": False, "error": "Provider returned an empty reply", "retryable": True, "session_id": sid})
                             return
-                        self._finish_stream(sid, provider, model, message, [], started)
+                        self._finish_stream(sid, provider, model, message, [], started, bot_dispatch)
                         return
                 except (HTTPError, URLError, TimeoutError, ValueError, EgressBlocked) as exc:
                     self._sse({"type": "error", "ok": False, "error": "Stream failed: " + str(exc)[:200], "retryable": True, "session_id": sid})
@@ -2065,6 +2076,8 @@ class Handler(BaseHTTPRequestHandler):
             force = query.get("force", ["0"])[0] == "1"
             server = query.get("server", ["composio"])[0]
             self.send_json(mcp_status(server=server, force=force)); return
+        if self.path == "/api/bots":
+            self.send_json(bot_system.roster()); return
         if self.path == "/api/mcp/servers":
             if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
             self.send_json({"ok": True, "servers": store().mcp_server_list()}); return
@@ -2257,6 +2270,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/chat":
             if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
             self.chat(data); return
+        if path == "/api/bots/dispatch":
+            if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            if self.setting("kill_switch", False):
+                self.send_json({"ok": False, "error": "Kill switch is active", "retryable": False}, 423); return
+            task = data.get("task", "")
+            if not isinstance(task, str) or not task.strip() or len(task) > 4000:
+                self.send_json({"ok": False, "error": "task must be 1-4000 characters", "retryable": False}, 400); return
+            params = data.get("params")
+            result = bot_system.dispatch(
+                task.strip(), bot_id=data.get("bot"),
+                approved=bool(data.get("approved")),
+                params=params if isinstance(params, dict) else {},
+                store=store(), receipt_sink=receipt)
+            self.send_json(result); return
         if path == "/api/voice/token":
             self.voice_token(data); return
         if path == "/api/web-search":
