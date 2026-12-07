@@ -17,6 +17,7 @@ file arguments the caller validated — never a bare directory, so it cannot
 recurse into files the caller excluded. No network calls from this module, ever.
 Install: `sudo apt install clamav` then `sudo freshclam`.
 """
+import errno
 import os
 import platform
 import re
@@ -82,10 +83,18 @@ class MemfdUnavailableError(OSError):
 
 def _memfd_create(name):
     """Create an anonymous memfd (Linux only). Raises
-    MemfdUnavailableError when the platform cannot provide one:
-    non-Linux OS (round 2.6, Big Chat P2 — the raw Linux syscall
-    number is not portable, and x86_64 also occurs on Intel macOS),
-    unknown architecture, or a failed syscall."""
+    MemfdUnavailableError ONLY when the platform genuinely cannot
+    provide one: non-Linux OS (round 2.6, Big Chat P2 — the raw Linux
+    syscall number is not portable, and x86_64 also occurs on Intel
+    macOS), unknown architecture, or a failed syscall with ENOSYS
+    (the kernel does not implement memfd_create).
+    Any other syscall failure raises the original OSError: EMFILE /
+    ENFILE (descriptor exhaustion) and ENOMEM (memory exhaustion)
+    are resource failures, and EINVAL / EINTR / EPERM are unexpected
+    operational failures — none of them proves the capability is
+    unavailable, so none of them may authorize the weaker
+    detection-only fallback. The caller fails closed on those
+    (round 2.7, Big Chat P1)."""
     import ctypes
     if sys.platform != "linux":
         raise MemfdUnavailableError(
@@ -98,7 +107,9 @@ def _memfd_create(name):
     fd = libc.syscall(nr, name.encode("utf-8"), _MFD_ALLOW_SEALING)
     if fd < 0:
         err = ctypes.get_errno()
-        raise MemfdUnavailableError(err, os.strerror(err))
+        if err == errno.ENOSYS:
+            raise MemfdUnavailableError(err, os.strerror(err))
+        raise OSError(err, os.strerror(err))
     return fd
 
 
