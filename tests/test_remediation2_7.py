@@ -33,6 +33,7 @@ import errno
 import hashlib
 import os
 import stat
+import sys
 
 import pytest
 
@@ -119,6 +120,8 @@ def test_memfd_create_einval_is_not_capability_unavailable(monkeypatch):
     assert excinfo.value.errno == errno.EINVAL
 
 
+@pytest.mark.skipif(sys.platform != "linux",
+                    reason="memfd_create is Linux-only")
 def test_memfd_create_real_syscall_still_works():
     """Control: the real syscall path is unchanged on Linux.
     (Note: the raw syscall fd is inheritable until _stage_memfd

@@ -341,6 +341,7 @@ class ClamAVEngine:
         staged_files = []
         fallback_used = False
         staging_init_failed = False
+        staging_init_error = None
         try:
             for i, orig in enumerate(files):
                 try:
@@ -356,21 +357,29 @@ class ClamAVEngine:
                         # detection-only fallback applies.
                         rec = None
                         memfd_unavailable = True
-                    except OSError:
+                    except OSError as exc:
                         # Unexpected staging initialization failure
                         # (write, seal, fstat, digest): fail closed —
-                        # no fallback for this file.
+                        # no fallback for this file. Keep the first
+                        # failure so the report can show which errno
+                        # caused it (round 2.8, Big Chat: errno
+                        # preservation must be verifiable at engine
+                        # level, not just in _memfd_create).
                         rec = None
                         staging_init_failed = True
+                        if staging_init_error is None:
+                            staging_init_error = exc
                     if rec is None and memfd_unavailable:
                         try:
                             rec = _stage_file(orig, fd, stage_dir, i)
                             fallback_used = True
-                        except OSError:
+                        except OSError as exc:
                             # The fallback backend itself failed to
                             # initialize: also fail closed.
                             rec = None
                             staging_init_failed = True
+                            if staging_init_error is None:
+                                staging_init_error = exc
                 finally:
                     os.close(fd)
                 if rec is None:
@@ -381,10 +390,20 @@ class ClamAVEngine:
                 # At least one file could not be staged because its
                 # staging initialization failed unexpectedly. The scan
                 # is incomplete: claim no findings rather than present
-                # a partial scan as complete.
+                # a partial scan as complete. The errno of the first
+                # failure is included so the cause is diagnosable
+                # from the report alone.
+                detail = ""
+                if (staging_init_error is not None
+                        and staging_init_error.errno is not None):
+                    err_no = staging_init_error.errno
+                    detail = (
+                        f" (errno {err_no} "
+                        f"{errno.errorcode.get(err_no, 'UNKNOWN')}: "
+                        f"{staging_init_error.strerror or os.strerror(err_no)})")
                 return {"engine": "clamav", "staged": True,
                         "reason": ("staged: staging initialization failed "
-                                   "for at least one file; scan incomplete "
+                                   f"for at least one file{detail}; scan incomplete "
                                    "— no findings claimed"),
                         "findings": []}
             if not staged_files:
