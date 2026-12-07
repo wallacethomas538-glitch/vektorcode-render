@@ -81,17 +81,34 @@ class ClamAVEngine:
                 return {"engine": "clamav", "staged": True,
                         "reason": "staged: secret-bearing file; scanning refused",
                         "findings": []}
-            if has_multiple_hard_links(target):
+            try:
+                multi_link = has_multiple_hard_links(target)
+            except OSError:
+                return {"engine": "clamav", "staged": True,
+                        "reason": ("staged: cannot determine link count; "
+                                   "scanning refused (could alias a secret file)"),
+                        "findings": []}
+            if multi_link:
                 return {"engine": "clamav", "staged": True,
                         "reason": ("staged: file has multiple hard links; "
                                    "scanning refused (could alias a secret file)"),
                         "findings": []}
             files = [target]
         elif target.is_dir():
-            files = [p for p in sorted(target.rglob("*"))
-                     if p.is_file() and not p.is_symlink()
-                     and not is_secret_scan_path(p)
-                     and not has_multiple_hard_links(p)]
+            files = []
+            for p in sorted(target.rglob("*")):
+                if not p.is_file() or p.is_symlink():
+                    continue
+                if is_secret_scan_path(p):
+                    continue
+                try:
+                    multi_link = has_multiple_hard_links(p)
+                except OSError:
+                    # Link count unknown: fail closed, exclude the file.
+                    continue
+                if multi_link:
+                    continue
+                files.append(p)
         else:
             return {"engine": "clamav", "staged": True,
                     "reason": f"staged: scan target does not exist: {target}",
@@ -128,7 +145,12 @@ class ClamAVEngine:
                 if not m:
                     continue
                 path = m.group("path")
-                if is_secret_scan_path(path) or has_multiple_hard_links(path):
+                try:
+                    multi_link = has_multiple_hard_links(path)
+                except OSError:
+                    # Link count unknown: fail closed, drop without hashing.
+                    continue
+                if is_secret_scan_path(path) or multi_link:
                     # Never report, never hash a secret-bearing or
                     # multi-link path, even if clamscan names one.
                     continue

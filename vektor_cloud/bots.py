@@ -593,11 +593,17 @@ class BotContext:
                        "secret-bearing file; only Vault may stat "
                        "secret files (metadata only), and no bot "
                        "reads secret contents")
-        if (what != "stat" and resolved.is_file()
-                and has_multiple_hard_links(resolved)):
-            self._deny(f"{what}:{path}",
-                       "file has multiple hard links; it could alias a "
-                       "secret file, so no bot reads its contents")
+        if what != "stat" and resolved.is_file():
+            try:
+                multi_link = has_multiple_hard_links(resolved)
+            except OSError:
+                self._deny(f"{what}:{path}",
+                           "cannot determine link count; it could alias a "
+                           "secret file, so no bot reads its contents")
+            if multi_link:
+                self._deny(f"{what}:{path}",
+                           "file has multiple hard links; it could alias a "
+                           "secret file, so no bot reads its contents")
         return resolved
 
     def stat_file(self, path):
@@ -741,12 +747,19 @@ def work_antivirus(ctx, task, params):
         ctx._deny(f"antivirus:{target}",
                   "secret-bearing target; Vault maps secret metadata, "
                   "bots never open secret files")
-    if resolved.is_file() and has_multiple_hard_links(resolved):
-        # Round 2.2: a hard-link alias can expose a secret file under
-        # a harmless name, so a multi-link file target is denied.
-        ctx._deny(f"antivirus:{target}",
-                  "file has multiple hard links; it could alias a "
-                  "secret file, so it is never scanned")
+    if resolved.is_file():
+        try:
+            multi_link = has_multiple_hard_links(resolved)
+        except OSError:
+            ctx._deny(f"antivirus:{target}",
+                      "cannot determine link count; it could alias a "
+                      "secret file, so it is never scanned")
+        if multi_link:
+            # Round 2.2: a hard-link alias can expose a secret file under
+            # a harmless name, so a multi-link file target is denied.
+            ctx._deny(f"antivirus:{target}",
+                      "file has multiple hard links; it could alias a "
+                      "secret file, so it is never scanned")
     target = str(resolved)
     av = ctx.get_antivirus()
     report = av.scan(target)
@@ -790,12 +803,19 @@ def work_aegis(ctx, task, params):
             ctx._deny(f"scan_file:{path}",
                       "secret-bearing file; Aegis does not scan secret "
                       "files — Vault maps their metadata only")
-        if Path(path).is_file() and has_multiple_hard_links(path):
-            # Round 2.2: a hard-link alias can expose a secret file
-            # under a harmless name, so Aegis never scans it.
-            ctx._deny(f"scan_file:{path}",
-                      "file has multiple hard links; it could alias a "
-                      "secret file, so Aegis never scans it")
+        if Path(path).is_file():
+            try:
+                multi_link = has_multiple_hard_links(path)
+            except OSError:
+                ctx._deny(f"scan_file:{path}",
+                          "cannot determine link count; it could alias a "
+                          "secret file, so Aegis never scans it")
+            if multi_link:
+                # Round 2.2: a hard-link alias can expose a secret file
+                # under a harmless name, so Aegis never scans it.
+                ctx._deny(f"scan_file:{path}",
+                          "file has multiple hard links; it could alias a "
+                          "secret file, so Aegis never scans it")
         # Same boundary as direct reads (P1 round 2): scan_file hands
         # the path to the AV machinery, which reads the bytes.
         resolved = ctx.check_fs_boundary(path, "scan_file")

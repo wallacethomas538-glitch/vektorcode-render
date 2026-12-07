@@ -137,7 +137,10 @@ def test_has_multiple_hard_links(tmp_path):
     assert has_multiple_hard_links(single) is True
     assert has_multiple_hard_links(copy) is True
     assert has_multiple_hard_links(tmp_path) is False
-    assert has_multiple_hard_links(tmp_path / "missing") is False
+    # Unstattable path: fail closed — the link count is unknown, so the
+    # helper raises instead of reporting "single-link" (Big Chat review).
+    with pytest.raises(OSError):
+        has_multiple_hard_links(tmp_path / "missing")
 
 
 # --- builtin scanning ------------------------------------------------------
@@ -336,3 +339,180 @@ def test_legit_scanning_and_quarantine_preserved(tmp_path, avbase):
     restored = av.restore(entry["quarantined_name"])
     assert restored["restored_to"] == str(bad)
     assert bad.exists()
+
+
+# --- stat failure is fail-closed (Big Chat round 2.2 review) ---------------
+# The first version of has_multiple_hard_links() returned False when
+# os.stat() failed. Big Chat correctly flagged that as fail-open: the
+# guard asserted "single-link" for a file whose link count was unknown.
+# The helper now raises OSError instead, and every caller treats that
+# as deny/skip/refuse — never as single-link. These tests pin that.
+
+def _stat_raising_for(target, real_stat):
+    """os.stat wrapper that fails only for one path (simulated I/O error)."""
+    def failing_stat(p, *args, **kwargs):
+        if str(p) == str(target):
+            raise OSError("simulated stat failure")
+        return real_stat(p, *args, **kwargs)
+    return failing_stat
+
+
+def _helper_raising_for(target):
+    """has_multiple_hard_links stand-in that fails only for one path."""
+    real = has_multiple_hard_links
+
+    def raising(path):
+        if str(path) == str(target):
+            raise OSError("simulated stat failure")
+        return real(path)
+
+    return raising
+
+
+def test_helper_raises_when_stat_fails(tmp_path, monkeypatch):
+    root = tmp_path / "tree"
+    root.mkdir()
+    target = root / "clean.txt"
+    target.write_text("clean\n")
+    monkeypatch.setattr(av_mod.os, "stat",
+                        _stat_raising_for(target, os.stat))
+    with pytest.raises(OSError, match="simulated stat failure"):
+        has_multiple_hard_links(target)
+
+
+def test_scan_file_refuses_when_link_count_unknown(
+        tmp_path, avbase, monkeypatch):
+    root = tmp_path / "tree"
+    root.mkdir()
+    target = root / "clean.txt"
+    target.write_text("clean\n")
+    monkeypatch.setattr(av_mod, "has_multiple_hard_links",
+                        _helper_raising_for(target))
+    av = Antivirus(base_dir=avbase)
+    with pytest.raises(ValueError, match="cannot determine link count"):
+        av.scan_file(target)
+
+
+def test_scan_directory_skips_when_link_count_unknown(
+        tmp_path, avbase, monkeypatch, opened):
+    root = tmp_path / "tree"
+    root.mkdir()
+    target = root / "trap.txt"
+    target.write_bytes(MZ_CONTENT)
+    good = root / "clean.txt"
+    good.write_text("clean\n")
+    monkeypatch.setattr(av_mod, "has_multiple_hard_links",
+                        _helper_raising_for(target))
+    av = Antivirus(base_dir=avbase)
+    report = av.scan(root, engine="builtin")
+    assert report["findings"] == []
+    assert str(target) not in opened
+
+
+def test_clamav_single_file_staged_when_link_count_unknown(
+        tmp_path, monkeypatch):
+    root = tmp_path / "tree"
+    root.mkdir()
+    target = root / "clean.exe"
+    target.write_bytes(b"clean exe")
+    monkeypatch.setattr(clam_mod, "has_multiple_hard_links",
+                        _helper_raising_for(target))
+    script = make_fake_clamscan(tmp_path)
+    engine = ClamAVEngine(binary=str(script))
+    report = engine.scan(target)
+    assert report["staged"] is True
+    assert "cannot determine link count" in report["reason"]
+    assert report["findings"] == []
+    assert read_argv_records(tmp_path) == []
+
+
+def test_clamav_dir_scan_excludes_when_link_count_unknown(
+        tmp_path, monkeypatch):
+    root = tmp_path / "tree"
+    root.mkdir()
+    target = root / "trap.exe"
+    target.write_bytes(b"clean exe")
+    good = root / "clean.exe"
+    good.write_bytes(b"clean exe")
+    monkeypatch.setattr(clam_mod, "has_multiple_hard_links",
+                        _helper_raising_for(target))
+    script = make_fake_clamscan(tmp_path)
+    engine = ClamAVEngine(binary=str(script))
+    report = engine.scan(root)
+    assert report["staged"] is False
+    records = read_argv_records(tmp_path)
+    assert len(records) == 1
+    assert str(target) not in records[0]
+    assert str(good) in records[0]
+    found_paths = {f["path"] for f in report["findings"]}
+    assert str(target) not in found_paths
+
+
+def test_clamav_drops_found_line_when_link_count_unknown(
+        tmp_path, monkeypatch):
+    root = tmp_path / "tree"
+    root.mkdir()
+    secret, alias = make_alias(root)
+    clean = root / "clean.exe"
+    clean.write_bytes(b"clean exe")
+    hashed = []
+    orig = clam_mod.sha256_of
+
+    def tracking_sha(path):
+        hashed.append(str(path))
+        return orig(path)
+
+    monkeypatch.setattr(clam_mod, "sha256_of", tracking_sha)
+    monkeypatch.setattr(clam_mod, "has_multiple_hard_links",
+                        _helper_raising_for(alias))
+    script = make_fake_clamscan(tmp_path)
+    engine = ClamAVEngine(binary=str(script))
+    report = engine.scan(root)
+    # The fake's lying FOUND line for the alias must be dropped, unhashed,
+    # even though the link count could not be determined.
+    assert all(f["path"] != str(alias) for f in report["findings"])
+    assert str(alias) not in hashed
+    assert [f["path"] for f in report["findings"]] == [str(clean)]
+
+
+def test_work_antivirus_denies_when_link_count_unknown(
+        tmp_path, avbase, monkeypatch):
+    root = tmp_path / "tree"
+    root.mkdir()
+    target = root / "clean.txt"
+    target.write_text("clean\n")
+    monkeypatch.setattr(bots, "has_multiple_hard_links",
+                        _helper_raising_for(target))
+    ctx = _ctx("antivirus", tmp_path, avbase)
+    with pytest.raises(BotDenied):
+        bots.work_antivirus(ctx, "", {"path": str(target)})
+
+
+def test_work_aegis_denies_when_link_count_unknown(
+        tmp_path, avbase, monkeypatch):
+    root = tmp_path / "tree"
+    root.mkdir()
+    target = root / "clean.txt"
+    target.write_text("clean\n")
+    monkeypatch.setattr(bots, "has_multiple_hard_links",
+                        _helper_raising_for(target))
+    ctx = _ctx("aegis", tmp_path, avbase)
+    with pytest.raises(BotDenied):
+        bots.work_aegis(ctx, "", {"path": str(target)})
+
+
+def test_direct_read_denies_when_link_count_unknown(
+        tmp_path, avbase, monkeypatch):
+    root = tmp_path / "tree"
+    root.mkdir()
+    target = root / "clean.txt"
+    target.write_text("clean\n")
+    monkeypatch.setattr(bots, "has_multiple_hard_links",
+                        _helper_raising_for(target))
+    ctx = _ctx("lens", tmp_path, avbase)
+    with pytest.raises(BotDenied):
+        ctx.read_file(target)
+    # Metadata-only stat still works: stat opens nothing, and the
+    # _guard_fs_path stat lane never consults the link count.
+    info = ctx.stat_file(target)
+    assert info["exists"] is True

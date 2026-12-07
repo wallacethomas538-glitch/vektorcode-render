@@ -84,12 +84,13 @@ def has_multiple_hard_links(path):
     scanning and reading paths refuse it rather than try to prove which
     inode it shares. Directories are exempt (their link count counts
     subdirectories, not aliases). Stat only — the file is never opened.
-    Unstattable paths return False; the caller skips them on open failure.
+
+    Raises OSError when the link count cannot be determined (round 2.2
+    follow-up, Big Chat review): a security guard must not report
+    "single-link" for a file it could not stat. Callers treat the raise
+    as deny — never as single-link.
     """
-    try:
-        st = os.stat(path)
-    except OSError:
-        return False
+    st = os.stat(path)
     return statmod.S_ISREG(st.st_mode) and st.st_nlink > 1
 
 
@@ -183,7 +184,14 @@ class Antivirus:
         for path in sorted(target.rglob("*")):
             if not path.is_file() or path.is_symlink():
                 continue
-            if is_secret_scan_path(path) or has_multiple_hard_links(path):
+            if is_secret_scan_path(path):
+                continue
+            try:
+                multi_link = has_multiple_hard_links(path)
+            except OSError:
+                # Link count unknown: fail closed, skip the file.
+                continue
+            if multi_link:
                 continue
             try:
                 digest = sha256_of(path)
@@ -250,7 +258,12 @@ class Antivirus:
         if is_secret_scan_path(target):
             raise ValueError(
                 f"secret-bearing file; scanning refused: {target}")
-        if has_multiple_hard_links(target):
+        try:
+            multi_link = has_multiple_hard_links(target)
+        except OSError:
+            raise ValueError(
+                f"cannot determine link count; scanning refused: {target}")
+        if multi_link:
             raise ValueError(
                 f"file has multiple hard links; scanning refused "
                 f"(could alias a secret file): {target}")
