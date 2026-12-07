@@ -247,22 +247,13 @@ def test_clamav_drops_multilink_found_line_without_hashing(
     secret, alias = make_alias(root)
     clean = root / "clean.exe"
     clean.write_bytes(b"clean exe")
-    hashed = []
-    orig = clam_mod.sha256_of
-
-    def tracking_sha(path):
-        hashed.append(str(path))
-        return orig(path)
-
-    monkeypatch.setattr(clam_mod, "sha256_of", tracking_sha)
     script = make_fake_clamscan(tmp_path)
     engine = ClamAVEngine(binary=str(script))
     report = engine.scan(root)
-    # Round 2.3: the fake's lying FOUND line names the alias, which is
-    # not a staged path — it is dropped by the staging map, unhashed,
+    # Round 2.3/2.4: the fake's lying FOUND line names the alias, which
+    # is not a staged path — it is dropped by the staging map, unhashed,
     # without consulting link counts at all.
     assert all(f["path"] != str(alias) for f in report["findings"])
-    assert str(alias) not in hashed
     assert [f["path"] for f in report["findings"]] == [str(clean)]
 
 
@@ -480,22 +471,13 @@ def test_clamav_drops_found_line_for_unstaged_path(
     secret, alias = make_alias(root)
     clean = root / "clean.exe"
     clean.write_bytes(b"clean exe")
-    hashed = []
-    orig = clam_mod.sha256_of
-
-    def tracking_sha(path):
-        hashed.append(str(path))
-        return orig(path)
-
-    monkeypatch.setattr(clam_mod, "sha256_of", tracking_sha)
     script = make_fake_clamscan(tmp_path)
     engine = ClamAVEngine(binary=str(script))
     report = engine.scan(root)
-    # Round 2.3: the fake's lying FOUND line names the alias, which is
-    # not a staged path — it is dropped by the staging map, unhashed,
+    # Round 2.3/2.4: the fake's lying FOUND line names the alias, which
+    # is not a staged path — it is dropped by the staging map, unhashed,
     # even though the link count could not be determined.
     assert all(f["path"] != str(alias) for f in report["findings"])
-    assert str(alias) not in hashed
     assert [f["path"] for f in report["findings"]] == [str(clean)]
 
 

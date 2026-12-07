@@ -162,12 +162,14 @@ def _ctx(bot_id, tmp_path, avbase):
 
 def _swap_before_open(monkeypatch, target, secret):
     """Adversary: the first open of target swaps it for a hard-link
-    alias of the secret BEFORE the real open runs."""
+    alias of the secret BEFORE the real open runs. Round 2.4: the
+    verified open walks component by component, so the wrapper matches
+    the final component name."""
     real_open = os.open
     swapped = {"done": False}
 
     def wrapper(path, *args, **kwargs):
-        if str(path) == str(target) and not swapped["done"]:
+        if str(path) == target.name and not swapped["done"]:
             swapped["done"] = True
             os.unlink(target)
             os.link(secret, target)
@@ -179,13 +181,14 @@ def _swap_before_open(monkeypatch, target, secret):
 
 def _swap_after_open(monkeypatch, target, secret):
     """Adversary: the first open of target succeeds, THEN the path is
-    swapped for a hard-link alias of the secret."""
+    swapped for a hard-link alias of the secret. Round 2.4: matches
+    the final component name (component-wise walk)."""
     real_open = os.open
     swapped = {"done": False}
 
     def wrapper(path, *args, **kwargs):
         fd = real_open(path, *args, **kwargs)
-        if str(path) == str(target) and not swapped["done"]:
+        if str(path) == target.name and not swapped["done"]:
             swapped["done"] = True
             os.unlink(target)
             os.link(secret, target)

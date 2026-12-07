@@ -25,7 +25,8 @@ import tempfile
 from pathlib import Path
 
 from .vektorbot_antivirus import (
-    has_multiple_hard_links, is_secret_scan_path, open_verified, sha256_of)
+    has_multiple_hard_links, is_secret_scan_path, open_verified,
+    sha256_of_fd)
 
 # Seconds allowed per clamscan run before we call it stuck and stage it.
 CLAMSCAN_TIMEOUT = 300
@@ -132,9 +133,16 @@ class ClamAVEngine:
         # Round 2.3 (P1): stage verified bytes in a private directory
         # and hand clamscan only the staged copies — never an original
         # path, which could be swapped between validation and the scan.
+        # Round 2.4 (P2): each staged copy keeps its own open
+        # descriptor plus its staging-time identity (device, inode,
+        # size, mtime). The reported digest is hashed from that
+        # descriptor, and the staged path is checked against the same
+        # identity before hashing — so a staged file swapped or
+        # modified between the scan and the hash cannot make the
+        # digest describe bytes ClamAV never examined.
         stage_dir = Path(tempfile.mkdtemp(prefix="clamav-stage-"))
         os.chmod(stage_dir, 0o700)
-        staged_to_orig = {}
+        staged_records = {}
         staged_files = []
         try:
             for i, orig in enumerate(files):
@@ -155,7 +163,16 @@ class ClamAVEngine:
                 finally:
                     os.close(fd)
                 os.chmod(staged, 0o600)
-                staged_to_orig[str(staged)] = str(orig)
+                try:
+                    rfd = os.open(staged, os.O_RDONLY | os.O_NOFOLLOW)
+                    rst = os.fstat(rfd)
+                except OSError:
+                    continue
+                staged_records[str(staged)] = {
+                    "orig": str(orig), "fd": rfd,
+                    "dev": rst.st_dev, "ino": rst.st_ino,
+                    "size": rst.st_size, "mtime_ns": rst.st_mtime_ns,
+                }
                 staged_files.append(staged)
             if not staged_files:
                 return {"engine": "clamav", "staged": False,
@@ -163,8 +180,13 @@ class ClamAVEngine:
                                    "(secret-bearing and multi-link files excluded)"),
                         "findings": []}
             findings, staged_reason = self._run_clamscan(
-                staged_files, staged_to_orig)
+                staged_files, staged_records)
         finally:
+            for rec in staged_records.values():
+                try:
+                    os.close(rec["fd"])
+                except OSError:
+                    pass
             shutil.rmtree(stage_dir, ignore_errors=True)
         if staged_reason is not None:
             return {"engine": "clamav", "staged": True,
@@ -172,11 +194,16 @@ class ClamAVEngine:
         return {"engine": "clamav", "staged": False, "reason": None,
                 "findings": findings}
 
-    def _run_clamscan(self, staged_files, staged_to_orig):
+    def _run_clamscan(self, staged_files, staged_records):
         """Run clamscan on staged copies only; map findings back to the
         original paths. A FOUND line naming a path outside the staging
-        map is dropped without hashing (lying line). The digest is taken
-        from the staged copy — the bytes clamscan actually flagged.
+        map is dropped without hashing (lying line). Before a finding
+        is reported, the staged path is checked against the identity
+        recorded at staging time (same device + inode, same size and
+        mtime) — a swapped or modified staged copy is dropped — and
+        the digest is hashed from the staged copy's own descriptor,
+        never by reopening the path, so the reported digest describes
+        the exact bytes ClamAV examined.
         Returns (findings, staged_reason): staged_reason is None on a
         completed run, or the reason the run must be reported staged
         (timeout, clamscan error) instead of a clean scan."""
@@ -203,17 +230,32 @@ class ClamAVEngine:
                 if not m:
                     continue
                 staged = m.group("path")
-                orig = staged_to_orig.get(staged)
-                if orig is None:
+                rec = staged_records.get(staged)
+                if rec is None:
                     # Not a file we staged: a lying line. Drop it.
                     continue
+                orig = rec["orig"]
                 if is_secret_scan_path(orig):
                     # Defense in depth: never report a secret-bearing
                     # original, even if clamscan names its staged copy.
                     continue
+                # Round 2.4 (P2): the staged path must still be the
+                # file we staged, unmodified — otherwise the digest
+                # would describe bytes ClamAV never examined.
+                try:
+                    pst = os.stat(staged)
+                    fst = os.fstat(rec["fd"])
+                except OSError:
+                    continue
+                if (pst.st_dev, pst.st_ino) != (rec["dev"], rec["ino"]):
+                    continue  # staged path was replaced
+                if (fst.st_size != rec["size"]
+                        or fst.st_mtime_ns != rec["mtime_ns"]):
+                    continue  # staged copy was modified in place
                 sig = m.group("sig")
                 try:
-                    digest = sha256_of(Path(staged))
+                    os.lseek(rec["fd"], 0, os.SEEK_SET)
+                    digest = sha256_of_fd(rec["fd"])
                 except OSError:
                     digest = None
                 findings.append({

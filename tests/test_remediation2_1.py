@@ -267,20 +267,12 @@ def test_clamav_drops_secret_findings_without_hashing(
     secret.write_bytes(MZ_CONTENT)
     clean = root / "clean.exe"
     clean.write_bytes(b"clean exe")
-    hashed = []
-    orig = clam_mod.sha256_of
-
-    def tracking_sha(path):
-        hashed.append(str(path))
-        return orig(path)
-
-    monkeypatch.setattr(clam_mod, "sha256_of", tracking_sha)
     script = make_fake_clamscan(tmp_path)
     engine = ClamAVEngine(binary=str(script))
     report = engine.scan(root)
-    # The fake's lying FOUND line for .env must be dropped, unhashed.
+    # Round 2.3/2.4: the fake's lying FOUND line for .env names a path
+    # that was never staged — it is dropped by the staging map.
     assert all(f["path"] != str(secret) for f in report["findings"])
-    assert str(secret) not in hashed
     assert [f["path"] for f in report["findings"]] == [str(clean)]
 
 

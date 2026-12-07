@@ -95,35 +95,71 @@ def has_multiple_hard_links(path):
 
 
 def open_verified(path):
-    """Open a file and verify the OPENED object (round 2.3, Big Chat P1).
+    """Open a file and verify the OPENED object (round 2.3, Big Chat P1;
+    hardened round 2.4, Big Chat P1).
 
     A stat-then-open sequence has a race: the path can be swapped for a
     hard-link alias between the check and the open, and the scanner
     would then read secret contents. This closes it by opening once
-    with O_RDONLY|O_NOFOLLOW and fstat()ing the descriptor: the check
-    and the read operate on the same inode, so a path swap after the
-    open cannot substitute another file's contents.
+    and fstat()ing the descriptor: the check and the read operate on
+    the same inode, so a path swap after the open cannot substitute
+    another file's contents.
+
+    Round 2.4 hardening, per Big Chat's round 2.3 review:
+
+    - Parent-directory symlink substitution: the path is walked
+      component by component from the filesystem root with
+      openat-style traversal (os.open with dir_fd) and O_NOFOLLOW on
+      EVERY component. A symlink in any parent directory fails the
+      open (ELOOP, or ENOTDIR for a symlinked directory) instead of
+      being followed, so the open cannot be redirected outside the
+      boundary the caller checked — the boundary check and the open
+      can no longer disagree about where the path leads. `..`
+      components are removed by lexical normalization before the
+      walk, never traversed.
+    - Non-regular files: the final component is opened with
+      O_NONBLOCK, so a FIFO cannot block the open waiting for a
+      writer; the descriptor type is verified with fstat() before any
+      content is read, and non-regular files are refused.
 
     Returns (fd, stat_result). The caller MUST read from the fd — never
     re-open by path — and close it. Raises ValueError for a multi-link
     file, a non-regular file, or a symlink (O_NOFOLLOW); raises OSError
     when the open or the fstat fails (link count unknown: fail closed).
     """
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    # Lexical normalization only — no symlink resolution, so a `..`
+    # can never climb out of the walked path.
+    apath = os.path.abspath(os.fspath(path))
+    parts = [p for p in apath.split(os.sep) if p]
+    if not parts:
+        raise ValueError(f"scan target must be a file: {path}")
+    cur = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        st = os.fstat(fd)
-    except OSError:
-        os.close(fd)
+        for i, comp in enumerate(parts):
+            last = i == len(parts) - 1
+            flags = os.O_RDONLY | os.O_NOFOLLOW
+            if last:
+                # O_NONBLOCK: a FIFO must not block the open.
+                flags |= os.O_NONBLOCK
+            else:
+                flags |= os.O_DIRECTORY
+            nxt = os.open(comp, flags, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+            if last:
+                st = os.fstat(cur)
+                if not statmod.S_ISREG(st.st_mode):
+                    raise ValueError(
+                        f"scan target must be a regular file: {path}")
+                if st.st_nlink > 1:
+                    raise ValueError(
+                        f"file has multiple hard links; scanning refused "
+                        f"(could alias a secret file): {path}")
+                return cur, st
+    except BaseException:
+        os.close(cur)
         raise
-    if not statmod.S_ISREG(st.st_mode):
-        os.close(fd)
-        raise ValueError(f"scan target must be a regular file: {path}")
-    if st.st_nlink > 1:
-        os.close(fd)
-        raise ValueError(
-            f"file has multiple hard links; scanning refused "
-            f"(could alias a secret file): {path}")
-    return fd, st
+    raise ValueError(f"scan target must be a file: {path}")
 
 
 def sha256_of_fd(fd):
