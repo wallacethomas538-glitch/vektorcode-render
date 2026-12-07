@@ -21,10 +21,11 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from .vektorbot_antivirus import (
-    has_multiple_hard_links, is_secret_scan_path, sha256_of)
+    has_multiple_hard_links, is_secret_scan_path, open_verified, sha256_of)
 
 # Seconds allowed per clamscan run before we call it stuck and stage it.
 CLAMSCAN_TIMEOUT = 300
@@ -62,6 +63,16 @@ class ClamAVEngine:
         itself, so it cannot recurse into secret files on its own. Any
         FOUND line naming a secret-bearing or multi-link path is dropped
         without hashing (defense in depth).
+
+        Round 2.3 (Big Chat P1): clamscan never receives an original
+        path at all. Each file is opened once with open_verified, its
+        verified bytes are copied to a private staging directory the
+        scanner owns, and clamscan is handed only the staged copy — so
+        a path swap between validation and the external scan cannot
+        substitute another file's contents. FOUND lines are mapped back
+        to the original path through the staging map; a line naming a
+        path outside the map (a lying line) is dropped without hashing,
+        and the digest is taken from the staged copy.
 
         Returns {"engine": "clamav", "staged": bool, "reason": str|None,
         "findings": [...]}. Never raises on scan problems — problems become
@@ -118,49 +129,95 @@ class ClamAVEngine:
                     "reason": ("no scannable files under target "
                                "(secret-bearing and multi-link files excluded)"),
                     "findings": []}
+        # Round 2.3 (P1): stage verified bytes in a private directory
+        # and hand clamscan only the staged copies — never an original
+        # path, which could be swapped between validation and the scan.
+        stage_dir = Path(tempfile.mkdtemp(prefix="clamav-stage-"))
+        os.chmod(stage_dir, 0o700)
+        staged_to_orig = {}
+        staged_files = []
+        try:
+            for i, orig in enumerate(files):
+                staged = stage_dir / f"{i}_{orig.name}"
+                try:
+                    fd, _st = open_verified(orig)
+                except (ValueError, OSError):
+                    continue  # fail closed: never stage unverified bytes
+                try:
+                    with open(staged, "wb") as out:
+                        while True:
+                            chunk = os.read(fd, 65536)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                except OSError:
+                    continue
+                finally:
+                    os.close(fd)
+                os.chmod(staged, 0o600)
+                staged_to_orig[str(staged)] = str(orig)
+                staged_files.append(staged)
+            if not staged_files:
+                return {"engine": "clamav", "staged": False,
+                        "reason": ("no scannable files under target "
+                                   "(secret-bearing and multi-link files excluded)"),
+                        "findings": []}
+            findings, staged_reason = self._run_clamscan(
+                staged_files, staged_to_orig)
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        if staged_reason is not None:
+            return {"engine": "clamav", "staged": True,
+                    "reason": staged_reason, "findings": []}
+        return {"engine": "clamav", "staged": False, "reason": None,
+                "findings": findings}
+
+    def _run_clamscan(self, staged_files, staged_to_orig):
+        """Run clamscan on staged copies only; map findings back to the
+        original paths. A FOUND line naming a path outside the staging
+        map is dropped without hashing (lying line). The digest is taken
+        from the staged copy — the bytes clamscan actually flagged.
+        Returns (findings, staged_reason): staged_reason is None on a
+        completed run, or the reason the run must be reported staged
+        (timeout, clamscan error) instead of a clean scan."""
         findings = []
-        for start in range(0, len(files), _CLAMSCAN_BATCH):
-            batch = files[start:start + _CLAMSCAN_BATCH]
+        for start in range(0, len(staged_files), _CLAMSCAN_BATCH):
+            batch = staged_files[start:start + _CLAMSCAN_BATCH]
             try:
                 proc = subprocess.run(
                     [self.binary, "--no-summary",
                      *[str(f) for f in batch]],
                     capture_output=True, text=True, timeout=self.timeout)
             except subprocess.TimeoutExpired:
-                return {"engine": "clamav", "staged": True,
-                        "reason": f"staged: clamscan timed out after {self.timeout}s",
-                        "findings": []}
+                return [], (f"staged: clamscan timed out after "
+                            f"{self.timeout}s")
             except OSError as e:
-                return {"engine": "clamav", "staged": True,
-                        "reason": f"staged: could not run clamscan: {e}",
-                        "findings": []}
+                return [], f"staged: could not run clamscan: {e}"
             # clamscan exit codes: 0 = clean, 1 = virus found, 2 = error.
             if proc.returncode not in (0, 1):
                 err = (proc.stderr or "").strip()[:200]
-                return {"engine": "clamav", "staged": True,
-                        "reason": f"staged: clamscan exited with code {proc.returncode}: {err}",
-                        "findings": []}
+                return [], (f"staged: clamscan exited with code "
+                            f"{proc.returncode}: {err}")
             for line in (proc.stdout or "").splitlines():
                 m = _FOUND_RE.match(line.strip())
                 if not m:
                     continue
-                path = m.group("path")
-                try:
-                    multi_link = has_multiple_hard_links(path)
-                except OSError:
-                    # Link count unknown: fail closed, drop without hashing.
+                staged = m.group("path")
+                orig = staged_to_orig.get(staged)
+                if orig is None:
+                    # Not a file we staged: a lying line. Drop it.
                     continue
-                if is_secret_scan_path(path) or multi_link:
-                    # Never report, never hash a secret-bearing or
-                    # multi-link path, even if clamscan names one.
+                if is_secret_scan_path(orig):
+                    # Defense in depth: never report a secret-bearing
+                    # original, even if clamscan names its staged copy.
                     continue
                 sig = m.group("sig")
                 try:
-                    digest = sha256_of(Path(path))
+                    digest = sha256_of(Path(staged))
                 except OSError:
                     digest = None
                 findings.append({
-                    "path": path,
+                    "path": orig,
                     "sha256": digest,
                     "engine": "clamav",
                     "reasons": [{
@@ -168,5 +225,4 @@ class ClamAVEngine:
                         "reason": f"ClamAV signature match: {sig}",
                     }],
                 })
-        return {"engine": "clamav", "staged": False, "reason": None,
-                "findings": findings}
+        return findings, None

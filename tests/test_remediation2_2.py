@@ -51,8 +51,9 @@ def avbase(tmp_path):
 
 @pytest.fixture
 def opened(monkeypatch):
-    """Record every file the builtin scanner opens, via its only two
-    file-open paths (sha256_of and heuristic_reasons)."""
+    """Record every file the builtin scanner opens, via its file-open
+    paths (sha256_of, heuristic_reasons, and — round 2.3 — the
+    verified descriptor opens through os.open)."""
     seen = []
 
     def tracking_sha(path):
@@ -63,12 +64,20 @@ def opened(monkeypatch):
 
     orig_heur = Antivirus.heuristic_reasons
 
-    def tracking_heur(path):
+    def tracking_heur(path, **kwargs):
         seen.append(str(path))
-        return orig_heur(path)
+        return orig_heur(path, **kwargs)
 
     monkeypatch.setattr(Antivirus, "heuristic_reasons",
                         staticmethod(tracking_heur))
+
+    real_open = os.open
+
+    def tracking_open(path, *args, **kwargs):
+        seen.append(str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(av_mod.os, "open", tracking_open)
     return seen
 
 
@@ -206,7 +215,14 @@ def test_clamav_dir_scan_never_receives_alias(tmp_path, avbase):
     assert str(root) not in argv
     assert str(alias) not in argv
     assert str(secret) not in argv
-    assert str(good) in argv
+    # Round 2.3: clamscan never receives an ORIGINAL path at all — only
+    # a staged copy in a private directory.
+    assert str(good) not in argv
+    staged_args = [a for a in argv if a.endswith(".exe")]
+    assert len(staged_args) == 1
+    assert "clamav-stage-" in staged_args[0]
+    assert staged_args[0].endswith("_clean.exe")
+    # Findings map back to the original path.
     found_paths = {f["path"] for f in report["findings"]}
     assert str(good) in found_paths
     assert str(alias) not in found_paths
@@ -242,7 +258,9 @@ def test_clamav_drops_multilink_found_line_without_hashing(
     script = make_fake_clamscan(tmp_path)
     engine = ClamAVEngine(binary=str(script))
     report = engine.scan(root)
-    # The fake's lying FOUND line for the alias must be dropped, unhashed.
+    # Round 2.3: the fake's lying FOUND line names the alias, which is
+    # not a staged path — it is dropped by the staging map, unhashed,
+    # without consulting link counts at all.
     assert all(f["path"] != str(alias) for f in report["findings"])
     assert str(alias) not in hashed
     assert [f["path"] for f in report["findings"]] == [str(clean)]
@@ -442,13 +460,20 @@ def test_clamav_dir_scan_excludes_when_link_count_unknown(
     assert report["staged"] is False
     records = read_argv_records(tmp_path)
     assert len(records) == 1
-    assert str(target) not in records[0]
-    assert str(good) in records[0]
+    argv = records[0]
+    assert str(target) not in argv
+    # Round 2.3: clamscan receives only the staged copy of the good
+    # file — never an original path.
+    assert str(good) not in argv
+    staged_args = [a for a in argv if a.endswith(".exe")]
+    assert len(staged_args) == 1
+    assert staged_args[0].endswith("_clean.exe")
     found_paths = {f["path"] for f in report["findings"]}
     assert str(target) not in found_paths
+    assert str(good) in found_paths
 
 
-def test_clamav_drops_found_line_when_link_count_unknown(
+def test_clamav_drops_found_line_for_unstaged_path(
         tmp_path, monkeypatch):
     root = tmp_path / "tree"
     root.mkdir()
@@ -463,12 +488,11 @@ def test_clamav_drops_found_line_when_link_count_unknown(
         return orig(path)
 
     monkeypatch.setattr(clam_mod, "sha256_of", tracking_sha)
-    monkeypatch.setattr(clam_mod, "has_multiple_hard_links",
-                        _helper_raising_for(alias))
     script = make_fake_clamscan(tmp_path)
     engine = ClamAVEngine(binary=str(script))
     report = engine.scan(root)
-    # The fake's lying FOUND line for the alias must be dropped, unhashed,
+    # Round 2.3: the fake's lying FOUND line names the alias, which is
+    # not a staged path — it is dropped by the staging map, unhashed,
     # even though the link count could not be determined.
     assert all(f["path"] != str(alias) for f in report["findings"])
     assert str(alias) not in hashed

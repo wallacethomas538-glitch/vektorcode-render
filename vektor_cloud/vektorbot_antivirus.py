@@ -94,6 +94,51 @@ def has_multiple_hard_links(path):
     return statmod.S_ISREG(st.st_mode) and st.st_nlink > 1
 
 
+def open_verified(path):
+    """Open a file and verify the OPENED object (round 2.3, Big Chat P1).
+
+    A stat-then-open sequence has a race: the path can be swapped for a
+    hard-link alias between the check and the open, and the scanner
+    would then read secret contents. This closes it by opening once
+    with O_RDONLY|O_NOFOLLOW and fstat()ing the descriptor: the check
+    and the read operate on the same inode, so a path swap after the
+    open cannot substitute another file's contents.
+
+    Returns (fd, stat_result). The caller MUST read from the fd — never
+    re-open by path — and close it. Raises ValueError for a multi-link
+    file, a non-regular file, or a symlink (O_NOFOLLOW); raises OSError
+    when the open or the fstat fails (link count unknown: fail closed).
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise
+    if not statmod.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise ValueError(f"scan target must be a regular file: {path}")
+    if st.st_nlink > 1:
+        os.close(fd)
+        raise ValueError(
+            f"file has multiple hard links; scanning refused "
+            f"(could alias a secret file): {path}")
+    return fd, st
+
+
+def sha256_of_fd(fd):
+    """SHA256 of the bytes behind an open descriptor, from its current
+    offset to EOF. Use with open_verified: the hashed object is the
+    verified object."""
+    h = hashlib.sha256()
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        h.update(chunk)
+    return h.hexdigest()
+
+
 def sha256_of(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -133,8 +178,15 @@ class Antivirus:
 
     # -- heuristics ----------------------------------------------------------
     @staticmethod
-    def heuristic_reasons(path: Path):
-        """Return a list of (severity, reason) tuples. Never just a verdict."""
+    def heuristic_reasons(path: Path, head=None, size=None):
+        """Return a list of (severity, reason) tuples. Never just a verdict.
+
+        head/size are the first bytes and the size of the VERIFIED object
+        (read from the open descriptor, round 2.3): when supplied, no
+        second open-by-path happens, so a path swap cannot substitute
+        other bytes. When omitted, the file is read by path (legacy
+        callers).
+        """
         reasons = []
         name = path.name
         suffix = path.suffix.lower()
@@ -149,21 +201,24 @@ class Antivirus:
             reasons.append(("medium",
                             "executable located in a temp/download directory"))
         # 3. MZ/PE header in a file that is not an executable
-        try:
-            with open(path, "rb") as f:
-                magic = f.read(2)
-            if magic == b"MZ" and suffix not in EXECUTABLE_SUFFIXES:
-                reasons.append(("high",
-                                "MZ/PE executable header inside a non-executable file"))
-        except OSError:
-            pass
+        if head is None:
+            try:
+                with open(path, "rb") as f:
+                    head = f.read(2)
+            except OSError:
+                head = b""
+        if head[:2] == b"MZ" and suffix not in EXECUTABLE_SUFFIXES:
+            reasons.append(("high",
+                            "MZ/PE executable header inside a non-executable file"))
         # 4. Zero-byte file masquerading as a document
-        try:
-            if path.stat().st_size == 0 and suffix in CONTENT_SUFFIXES:
-                reasons.append(("low",
-                                f"zero-byte file masquerading as {suffix} document"))
-        except OSError:
-            pass
+        if size is None:
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = None
+        if size == 0 and suffix in CONTENT_SUFFIXES:
+            reasons.append(("low",
+                            f"zero-byte file masquerading as {suffix} document"))
         return reasons
 
     # -- scanning --------------------------------------------------------------
@@ -193,14 +248,25 @@ class Antivirus:
                 continue
             if multi_link:
                 continue
+            # Round 2.3 (P1): verify the OPENED descriptor and read from
+            # it — never re-open by path — so a path swap between the
+            # check and the read cannot substitute another file.
             try:
-                digest = sha256_of(path)
+                fd, st = open_verified(path)
+            except (ValueError, OSError):
+                continue
+            try:
+                head = os.pread(fd, 2, 0)
+                digest = sha256_of_fd(fd)
             except OSError:
                 continue
+            finally:
+                os.close(fd)
             reasons = []
             if digest in blocklist:
                 reasons.append(("high", "SHA256 matches local blocklist"))
-            reasons.extend(self.heuristic_reasons(path))
+            reasons.extend(self.heuristic_reasons(path, head=head,
+                                                 size=st.st_size))
             if reasons:
                 findings.append({"path": str(path), "sha256": digest,
                                  "engine": "builtin",
@@ -223,15 +289,31 @@ class Antivirus:
             if engine == "clamav":
                 return clamav.scan(path)  # staged: binary missing
         findings = []
+        # Round 2.3 (P1): verify the OPENED descriptor and read from it —
+        # never re-open by path — so a path swap between the check and
+        # the read cannot substitute another file's contents. A
+        # multi-link descriptor on a directly named file raises
+        # (scan_file's contract); an unreadable file yields no findings.
         try:
-            digest = sha256_of(path)
+            fd, st = open_verified(path)
+        except ValueError:
+            raise
         except OSError:
             return {"engine": "builtin", "staged": False, "reason": None,
                     "findings": []}
+        try:
+            head = os.pread(fd, 2, 0)
+            digest = sha256_of_fd(fd)
+        except OSError:
+            return {"engine": "builtin", "staged": False, "reason": None,
+                    "findings": []}
+        finally:
+            os.close(fd)
         reasons = []
         if digest in self.load_blocklist():
             reasons.append(("high", "SHA256 matches local blocklist"))
-        reasons.extend(self.heuristic_reasons(path))
+        reasons.extend(self.heuristic_reasons(path, head=head,
+                                             size=st.st_size))
         if reasons:
             findings.append({"path": str(path), "sha256": digest,
                              "engine": "builtin",

@@ -66,7 +66,8 @@ from vektor_cloud.core import kill_on
 from vektor_cloud.egress import EgressBlocked, guard_url
 from vektor_cloud.receipts import ReceiptLog, redact
 from vektor_cloud.sandbox import Sandbox
-from vektor_cloud.vektorbot_antivirus import Antivirus, has_multiple_hard_links
+from vektor_cloud.vektorbot_antivirus import (
+    Antivirus, has_multiple_hard_links, open_verified, sha256_of_fd)
 from vektor_cloud.vektorbot_fangs import VEKTOR_ALLOWLIST, FangsRunner
 from vektor_cloud.vektorbot_http import PinnedHTTPS
 
@@ -621,31 +622,58 @@ class BotContext:
 
     def read_file(self, path, max_chars=20000):
         """Read a NON-secret file (sanitized). Secret-bearing files are
-        denied to every bot including Vault."""
+        denied to every bot including Vault. Round 2.3 (P1): the bytes
+        are read from the verified descriptor, never re-opened by path,
+        so a path swap between the guard and the read cannot substitute
+        another file's contents."""
         self._need_backend("filesystem_read")
         p = self._guard_fs_path(path, "read_file")
-        return sanitize_output(p.read_text(encoding="utf-8",
-                                           errors="replace"), max_chars)
+        try:
+            fd, _st = open_verified(p)
+        except (ValueError, OSError) as e:
+            self._deny(f"read_file:{path}",
+                       f"verified open failed ({e}); no bot reads its contents")
+        fh = os.fdopen(fd, "r", encoding="utf-8", errors="replace")
+        try:
+            text = fh.read()
+        finally:
+            fh.close()
+        return sanitize_output(text, max_chars)
 
     def read_source(self, path, max_chars=1_000_000):
         """Raw source read for Lens's AST audit (faithful text, no
         sanitizing — findings never include secret values). Same
-        secret guard as read_file."""
+        secret guard as read_file. Round 2.3 (P1): reads from the
+        verified descriptor, never re-opens by path."""
         self._need_backend("filesystem_read")
         p = self._guard_fs_path(path, "read_source")
-        text = p.read_text(encoding="utf-8", errors="replace")
+        try:
+            fd, _st = open_verified(p)
+        except (ValueError, OSError) as e:
+            self._deny(f"read_source:{path}",
+                       f"verified open failed ({e}); no bot reads its contents")
+        fh = os.fdopen(fd, "r", encoding="utf-8", errors="replace")
+        try:
+            text = fh.read()
+        finally:
+            fh.close()
         return text[:max_chars]
 
     def hash_file(self, path):
         """sha256 of a NON-secret file (Proof's evidence). Hashing a
-        secret file would read its contents — denied to every bot."""
+        secret file would read its contents — denied to every bot.
+        Round 2.3 (P1): hashes the verified descriptor, never the path."""
         self._need_backend("filesystem_read")
         p = self._guard_fs_path(path, "hash_file")
-        digest = hashlib.sha256()
-        with open(p, "rb") as fh:
-            for chunk in iter(lambda: fh.read(65536), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
+        try:
+            fd, _st = open_verified(p)
+        except (ValueError, OSError) as e:
+            self._deny(f"hash_file:{path}",
+                       f"verified open failed ({e}); no bot reads its contents")
+        try:
+            return sha256_of_fd(fd)
+        finally:
+            os.close(fd)
 
     def walk_files(self, root, cap=5000):
         """List files under root (names only — contents still go
@@ -799,13 +827,18 @@ def work_aegis(ctx, task, params):
                 "findings": findings[:40]}
     if path:
         ctx.tool("antivirus")
-        if is_secret_path(path):
+        # Round 2.3 (Big Chat P2): the filesystem sandbox boundary is
+        # established FIRST, before any filesystem operation on the
+        # supplied target — and the secret / hard-link checks run on
+        # the RESOLVED path, not the caller-supplied spelling.
+        resolved = ctx.check_fs_boundary(path, "scan_file")
+        if is_secret_path(resolved):
             ctx._deny(f"scan_file:{path}",
                       "secret-bearing file; Aegis does not scan secret "
                       "files — Vault maps their metadata only")
-        if Path(path).is_file():
+        if Path(resolved).is_file():
             try:
-                multi_link = has_multiple_hard_links(path)
+                multi_link = has_multiple_hard_links(resolved)
             except OSError:
                 ctx._deny(f"scan_file:{path}",
                           "cannot determine link count; it could alias a "
@@ -816,9 +849,6 @@ def work_aegis(ctx, task, params):
                 ctx._deny(f"scan_file:{path}",
                           "file has multiple hard links; it could alias a "
                           "secret file, so Aegis never scans it")
-        # Same boundary as direct reads (P1 round 2): scan_file hands
-        # the path to the AV machinery, which reads the bytes.
-        resolved = ctx.check_fs_boundary(path, "scan_file")
         report = aegis_mod.scan_file(str(resolved))
         return {"status": "completed",
                 "summary": f"Aegis file scan of {path}: "

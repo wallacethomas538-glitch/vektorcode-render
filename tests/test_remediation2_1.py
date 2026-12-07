@@ -21,6 +21,7 @@ secrets, no live ClamAV, no network):
 """
 import hashlib
 import json
+import os
 import stat
 
 import pytest
@@ -55,8 +56,9 @@ def avbase(tmp_path):
 
 @pytest.fixture
 def opened(monkeypatch):
-    """Record every file the builtin scanner opens, via its only two
-    file-open paths (sha256_of and heuristic_reasons)."""
+    """Record every file the builtin scanner opens, via its file-open
+    paths (sha256_of, heuristic_reasons, and — round 2.3 — the
+    verified descriptor opens through os.open)."""
     seen = []
 
     def tracking_sha(path):
@@ -67,12 +69,20 @@ def opened(monkeypatch):
 
     orig_heur = Antivirus.heuristic_reasons
 
-    def tracking_heur(path):
+    def tracking_heur(path, **kwargs):
         seen.append(str(path))
-        return orig_heur(path)
+        return orig_heur(path, **kwargs)
 
     monkeypatch.setattr(Antivirus, "heuristic_reasons",
                         staticmethod(tracking_heur))
+
+    real_open = os.open
+
+    def tracking_open(path, *args, **kwargs):
+        seen.append(str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(av_mod.os, "open", tracking_open)
     return seen
 
 
@@ -230,10 +240,18 @@ def test_clamav_dir_scan_passes_only_nons_secret_files(tmp_path, avbase):
     # No recursive directory argument, no -r: explicit files only.
     assert "-r" not in argv
     assert str(root) not in argv
-    assert str(good) in argv
-    assert str(bad) in argv
+    # Round 2.3: clamscan receives only staged copies — never an
+    # original path, secret or not.
+    assert str(good) not in argv
+    assert str(bad) not in argv
+    staged_exes = sorted(a for a in argv if a.endswith(".exe"))
+    assert len(staged_exes) == 2
+    assert all("clamav-stage-" in a for a in staged_exes)
+    assert any(a.endswith("_clean.exe") for a in staged_exes)
+    assert any(a.endswith("_bad.exe") for a in staged_exes)
     for secret in secrets:
         assert str(secret) not in argv
+    # Findings map back to the original paths.
     found_paths = {f["path"] for f in report["findings"]}
     assert str(bad) in found_paths
     assert str(good) in found_paths
@@ -275,7 +293,13 @@ def test_clamav_single_file_scan(tmp_path):
     assert report["engine"] == "clamav"
     assert [f["path"] for f in report["findings"]] == [str(target)]
     records = read_argv_records(tmp_path)
-    assert records == [["--no-summary", str(target)]]
+    assert len(records) == 1
+    # Round 2.3: clamscan receives the staged copy, never the original.
+    assert len(records[0]) == 2
+    assert records[0][0] == "--no-summary"
+    assert records[0][1] != str(target)
+    assert "clamav-stage-" in records[0][1]
+    assert records[0][1].endswith("_bad.exe")
 
 
 def test_clamav_batches_many_files(tmp_path):
