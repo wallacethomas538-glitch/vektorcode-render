@@ -22,6 +22,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -66,20 +67,38 @@ _F_SEAL_GROW = 0x0004
 _F_SEAL_WRITE = 0x0008
 
 
+class MemfdUnavailableError(OSError):
+    """Raised only when a sealed memfd cannot exist on this platform:
+    not Linux, unknown architecture, or the memfd_create syscall
+    itself failed. It is a documented CAPABILITY-unavailable
+    condition — the only memfd failure that permits the detection-only
+    file-copy fallback (round 2.6, Big Chat follow-up P2). Any other
+    staging failure (write, seal, fstat, digest) is an unexpected
+    security/integrity initialization failure and must fail closed
+    with no fallback. It subclasses OSError so existing except
+    OSError handlers still catch it; callers that must distinguish
+    the two catch this class first."""
+
+
 def _memfd_create(name):
-    """Create an anonymous memfd (Linux). Raises OSError when the
-    platform cannot provide one (non-Linux, old kernel, unknown
-    architecture)."""
+    """Create an anonymous memfd (Linux only). Raises
+    MemfdUnavailableError when the platform cannot provide one:
+    non-Linux OS (round 2.6, Big Chat P2 — the raw Linux syscall
+    number is not portable, and x86_64 also occurs on Intel macOS),
+    unknown architecture, or a failed syscall."""
     import ctypes
+    if sys.platform != "linux":
+        raise MemfdUnavailableError(
+            f"memfd unavailable: not Linux (sys.platform={sys.platform!r})")
     nr = _MEMFD_CREATE_NR.get(platform.machine())
     if nr is None:
-        raise OSError(
+        raise MemfdUnavailableError(
             f"memfd unavailable: unknown architecture {platform.machine()}")
     libc = ctypes.CDLL(None, use_errno=True)
     fd = libc.syscall(nr, name.encode("utf-8"), _MFD_ALLOW_SEALING)
     if fd < 0:
         err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err))
+        raise MemfdUnavailableError(err, os.strerror(err))
     return fd
 
 
@@ -100,12 +119,26 @@ def _write_all(fd, data):
 
 
 def _stage_memfd(orig, vfd):
-    """Stage verified bytes in a sealed memfd. Returns a record or
-    raises OSError (memfd unavailable / write / seal / fstat failed).
+    """Stage verified bytes in a sealed memfd. Returns a record.
+    Raises MemfdUnavailableError only when _memfd_create cannot
+    provide a memfd (capability-unavailable — the caller may fall
+    back). Raises plain OSError for any other initialization failure
+    (write, seal, fstat, digest) — those are unexpected
+    security/integrity failures and the caller must fail closed
+    with no fallback (round 2.6, Big Chat follow-up P2).
     Never closes vfd (the caller owns it). Closes the memfd on every
-    failed initialization path (round 2.5 P2)."""
+    failed initialization path (round 2.5 P2).
+
+    The memfd descriptor is deliberately set NON-inheritable in the
+    parent (round 2.6, Big Chat P2): the raw syscall returns a
+    descriptor WITHOUT close-on-exec, so merely removing the old
+    set_inheritable(True) call is not enough — it must be set False
+    explicitly. subprocess.run() receives it through pass_fds, which
+    exposes it to the intended scanner child only — unrelated child
+    processes never inherit it."""
     mfd = _memfd_create(f"clamav-stage-{Path(orig).name}")
     try:
+        os.set_inheritable(mfd, False)
         os.lseek(vfd, 0, os.SEEK_SET)
         while True:
             chunk = os.read(vfd, 65536)
@@ -113,7 +146,6 @@ def _stage_memfd(orig, vfd):
                 break
             _write_all(mfd, chunk)
         _seal_memfd(mfd)
-        os.set_inheritable(mfd, True)
         rst = os.fstat(mfd)
         os.lseek(mfd, 0, os.SEEK_SET)
         pre_digest = sha256_of_fd(mfd)
@@ -208,16 +240,20 @@ class ClamAVEngine:
         naming a path outside the map (a lying line) is dropped
         without hashing, and the digest is taken from the staged copy.
 
-        Round 2.5 (Big Chat P1): staging is a sealed memfd when the
-        platform supports it (Linux memfd_create + seals) — the
-        staged bytes are immutable, so a same-UID scanner subprocess
-        cannot modify them in place even while preserving the size
-        and restoring the mtime. A pre/post content digest comparison
-        is the additional detection for the file-copy fallback (used
-        only when memfd is unavailable), honestly labeled
-        detection-only in the result reason.
+        Round 2.6 (Big Chat P1 + follow-up P2): the detection-only
+        fallback is permitted ONLY when the memfd is genuinely
+        unavailable on this platform (MemfdUnavailableError: not
+        Linux, unknown architecture, failed memfd_create syscall).
+        Any other staging initialization failure (write, seal,
+        fstat, digest — in either backend) fails closed: the file is
+        skipped, no fallback is attempted, and the whole scan is
+        reported staged/incomplete with no findings claimed. The
+        completed result also carries an "integrity" field
+        ("sealed-memfd" or "detection-only") so callers never have
+        to parse the reason string to learn which guarantee held.
 
         Returns {"engine": "clamav", "staged": bool, "reason": str|None,
+        "integrity": "sealed-memfd"|"detection-only"|absent,
         "findings": [...]}. Never raises on scan problems — problems become
         staged results, never fabricated findings.
         """
@@ -293,6 +329,7 @@ class ClamAVEngine:
         staged_records = {}
         staged_files = []
         fallback_used = False
+        staging_init_failed = False
         try:
             for i, orig in enumerate(files):
                 try:
@@ -300,22 +337,45 @@ class ClamAVEngine:
                 except (ValueError, OSError):
                     continue  # fail closed: never stage unverified bytes
                 try:
+                    memfd_unavailable = False
                     try:
                         rec = _stage_memfd(orig, fd)
-                    except OSError:
+                    except MemfdUnavailableError:
+                        # Genuine capability-unavailable: the documented
+                        # detection-only fallback applies.
                         rec = None
-                    if rec is None:
+                        memfd_unavailable = True
+                    except OSError:
+                        # Unexpected staging initialization failure
+                        # (write, seal, fstat, digest): fail closed —
+                        # no fallback for this file.
+                        rec = None
+                        staging_init_failed = True
+                    if rec is None and memfd_unavailable:
                         try:
                             rec = _stage_file(orig, fd, stage_dir, i)
                             fallback_used = True
                         except OSError:
+                            # The fallback backend itself failed to
+                            # initialize: also fail closed.
                             rec = None
+                            staging_init_failed = True
                 finally:
                     os.close(fd)
                 if rec is None:
                     continue
                 staged_records[rec["argv_path"]] = rec
                 staged_files.append(rec["argv_path"])
+            if staging_init_failed:
+                # At least one file could not be staged because its
+                # staging initialization failed unexpectedly. The scan
+                # is incomplete: claim no findings rather than present
+                # a partial scan as complete.
+                return {"engine": "clamav", "staged": True,
+                        "reason": ("staged: staging initialization failed "
+                                   "for at least one file; scan incomplete "
+                                   "— no findings claimed"),
+                        "findings": []}
             if not staged_files:
                 return {"engine": "clamav", "staged": False,
                         "reason": ("no scannable files under target "
@@ -334,12 +394,14 @@ class ClamAVEngine:
             return {"engine": "clamav", "staged": True,
                     "reason": staged_reason, "findings": []}
         reason = None
+        integrity = "sealed-memfd"
         if fallback_used:
+            integrity = "detection-only"
             reason = ("staged via private file copy (detection-only "
                       "integrity: sealed memfd unavailable on this "
-                      "platform — see evidence report section 15)")
+                      "platform — see evidence report section 16)")
         return {"engine": "clamav", "staged": False, "reason": reason,
-                "findings": findings}
+                "integrity": integrity, "findings": findings}
 
     def _run_clamscan(self, staged_files, staged_records):
         """Run clamscan on staged copies only; map findings back to the

@@ -27,6 +27,7 @@ says so.
 Safe test doubles and synthetic content only (no real secrets, no live
 ClamAV, no network).
 """
+import errno
 import hashlib
 import json
 import os
@@ -36,7 +37,8 @@ import pytest
 
 from vektor_cloud.vektorbot_antivirus import open_verified
 import vektor_cloud.vektorbot_clamav_engine as clam_mod
-from vektor_cloud.vektorbot_clamav_engine import ClamAVEngine
+from vektor_cloud.vektorbot_clamav_engine import (
+    ClamAVEngine, MemfdUnavailableError)
 
 
 @pytest.fixture(autouse=True)
@@ -78,37 +80,57 @@ def _read_argv_records(script_dir, record_name="argv_record.jsonl"):
 
 def _make_size_mtime_tamper_fake(script_dir):
     """Fake clamscan that runs Big Chat's exact attack on every file
-    arg: modify the staged bytes in place (same size, every byte
-    flipped), then restore the original mtime_ns — and record the
-    pre/post size and mtime, plus whether the modification succeeded.
-    Prints FOUND first, so a dropped finding proves the engine caught
-    the tamper rather than never seeing a signature."""
+    arg — but records each step separately (round 2.6, Big Chat
+    follow-up P1): open the inherited /dev/fd/N, read the bytes and
+    record their digest, then attempt the in-place write and record
+    its errno independently. A bare "modified=False" proves nothing;
+    the separate records prove the scanner opened the fd, read the
+    original bytes, and that the write failed specifically because
+    the memfd is sealed. Prints FOUND first, so a dropped finding
+    proves the engine caught the tamper rather than never seeing a
+    signature."""
     script = script_dir / "tamper.py"
     script.write_text(
         "#!/usr/bin/env python3\n"
-        "import json, os, sys\n"
+        "import hashlib, json, os, sys\n"
         "from pathlib import Path\n"
         "record = Path(__file__).with_name('tamper_record.json')\n"
         "outcome = {}\n"
         "for arg in sys.argv[1:]:\n"
         "    if arg != '--no-summary':\n"
         "        print(f'{arg}: EICAR-Test FOUND')\n"
+        "        entry = {}\n"
+        "        data = None\n"
+        "        try:\n"
+        "            with open(arg, 'rb') as f:\n"
+        "                data = f.read()\n"
+        "            entry['opened'] = True\n"
+        "            entry['read_sha256'] = hashlib.sha256(data).hexdigest()\n"
+        "            entry['read_len'] = len(data)\n"
+        "        except OSError as e:\n"
+        "            entry['opened'] = False\n"
+        "            entry['open_errno'] = e.errno\n"
+        "            entry['open_error'] = str(e)\n"
         "        try:\n"
         "            st = os.stat(arg)\n"
-        "            data = open(arg, 'rb').read()\n"
+        "            if data is None:\n"
+        "                raise OSError('no data read; write not attempted')\n"
         "            tampered = bytes(b ^ 0xFF for b in data)\n"
-        "            open(arg, 'wb').write(tampered)\n"
+        "            with open(arg, 'wb') as f:\n"
+        "                f.write(tampered)\n"
         "            os.utime(arg, ns=(st.st_mtime_ns, st.st_mtime_ns))\n"
         "            after = os.stat(arg)\n"
-        "            outcome[arg] = {\n"
-        "                'modified': True,\n"
-        "                'size_before': st.st_size,\n"
-        "                'size_after': after.st_size,\n"
-        "                'mtime_before': st.st_mtime_ns,\n"
-        "                'mtime_after': after.st_mtime_ns,\n"
-        "            }\n"
+        "            entry['write_ok'] = True\n"
+        "            entry['modified'] = True\n"
+        "            entry['size_before'] = st.st_size\n"
+        "            entry['size_after'] = after.st_size\n"
+        "            entry['mtime_before'] = st.st_mtime_ns\n"
+        "            entry['mtime_after'] = after.st_mtime_ns\n"
         "        except OSError as e:\n"
-        "            outcome[arg] = {'modified': False, 'error': str(e)}\n"
+        "            entry['write_ok'] = False\n"
+        "            entry['write_errno'] = e.errno\n"
+        "            entry['write_error'] = str(e)\n"
+        "        outcome[arg] = entry\n"
         "with open(record, 'w') as f:\n"
         "    json.dump(outcome, f)\n"
     )
@@ -154,7 +176,13 @@ def test_clamav_memfd_tamper_attempt_fails_size_mtime_attack(
     """Big Chat's exact attack against the sealed memfd: modify the
     staged bytes in place, preserve the size, restore the mtime. The
     write itself must fail — the memfd is immutable — so the finding
-    stands with the original bytes' digest."""
+    stands with the original bytes' digest.
+
+    Round 2.6 (Big Chat follow-up P1): the fake records each step
+    separately, so the test proves the scanner opened the inherited
+    /dev/fd/N, read the original bytes, and that the write failed
+    specifically because the memfd is sealed (EPERM) — not merely
+    that "modified" came back False for some unknown reason."""
     root = tmp_path / "tree"
     root.mkdir()
     good = root / "clean.exe"
@@ -165,7 +193,14 @@ def test_clamav_memfd_tamper_attempt_fails_size_mtime_attack(
     outcome = _read_tamper_record(tmp_path)
     assert outcome, "the fake never recorded its tamper attempt"
     entry = next(iter(outcome.values()))
-    assert entry["modified"] is False, "the sealed memfd was written!"
+    # The scanner opened the inherited descriptor and read the
+    # original bytes — proven, not assumed.
+    assert entry["opened"] is True, "the fake could not open /dev/fd/N"
+    assert entry["read_sha256"] == hashlib.sha256(b"clean exe").hexdigest()
+    assert entry["read_len"] == len(b"clean exe")
+    # The write failed specifically because the memfd is sealed.
+    assert entry["write_ok"] is False, "the sealed memfd was written!"
+    assert entry["write_errno"] == errno.EPERM
     assert report["staged"] is False
     assert [f["path"] for f in report["findings"]] == [str(good)]
     assert report["findings"][0]["sha256"] == hashlib.sha256(
@@ -183,15 +218,24 @@ def test_clamav_fallback_tamper_dropped_by_content_digest(
     root.mkdir()
     good = root / "clean.exe"
     good.write_bytes(b"clean exe")
+    # Round 2.6: capability-unavailable must be signaled with the
+    # dedicated error — a plain OSError is now an init failure and
+    # fails closed with no fallback.
     monkeypatch.setattr(clam_mod, "_memfd_create",
                         lambda name: (_ for _ in ()).throw(
-                            OSError("injected memfd failure")))
+                            MemfdUnavailableError(
+                                "injected memfd unavailable")))
     script = _make_size_mtime_tamper_fake(tmp_path)
     engine = ClamAVEngine(binary=str(script))
     report = engine.scan(root)
     outcome = _read_tamper_record(tmp_path)
     assert outcome, "the fake never recorded its tamper attempt"
     entry = next(iter(outcome.values()))
+    # The scanner opened the staged file copy and read the original
+    # bytes before the attack — the tamper is real, not assumed.
+    assert entry["opened"] is True
+    assert entry["read_sha256"] == hashlib.sha256(b"clean exe").hexdigest()
+    assert entry["write_ok"] is True, "the attack did not run"
     assert entry["modified"] is True, "the attack did not run"
     # The metadata checks would have passed: size preserved, mtime
     # restored. Only the content digest can drop this finding.
@@ -241,12 +285,17 @@ def test_staging_memfd_fd_not_leaked_on_fstat_failure(
     engine = ClamAVEngine(binary=str(script))
     report = engine.scan(root)
     after = _open_fd_count()
-    # The failed memfd was closed, not leaked; the scan completed via
-    # the file-copy fallback (reason says so).
+    # The failed memfd was closed, not leaked. Round 2.6 (Big Chat
+    # follow-up P2): an fstat failure during memfd staging is an
+    # unexpected initialization failure, so it fails closed with NO
+    # fallback — the scan is reported staged/incomplete, not silently
+    # completed through the file copy. (Contract change from round
+    # 2.5, where this case fell back; the fd-leak assertion is
+    # unchanged.)
     assert after <= before, f"fd leak: {before} -> {after}"
-    assert report["staged"] is False
-    assert report["reason"] is not None
-    assert "detection-only" in report["reason"]
+    assert report["staged"] is True
+    assert report["findings"] == []
+    assert "staging initialization failed" in (report["reason"] or "")
 
 
 def test_staging_file_fd_not_leaked_on_fstat_failure(
@@ -255,9 +304,12 @@ def test_staging_file_fd_not_leaked_on_fstat_failure(
     root.mkdir()
     good = root / "clean.exe"
     good.write_bytes(b"clean exe")
+    # Round 2.6: capability-unavailable must be signaled with the
+    # dedicated error, or the engine fails closed with no fallback.
     monkeypatch.setattr(clam_mod, "_memfd_create",
                         lambda name: (_ for _ in ()).throw(
-                            OSError("injected memfd failure")))
+                            MemfdUnavailableError(
+                                "injected memfd unavailable")))
     script = _make_recording_fake(tmp_path)
     _failing_fstat_wrapper(monkeypatch, "/clamav-stage-")
     before = _open_fd_count()
@@ -265,10 +317,14 @@ def test_staging_file_fd_not_leaked_on_fstat_failure(
     report = engine.scan(root)
     after = _open_fd_count()
     # The record descriptor was closed on the failed fstat (round 2.5
-    # P2); the file was skipped, so no finding and no leak.
+    # P2). Round 2.6 (Big Chat follow-up P2): a failed fallback
+    # initialization is also an unexpected failure, so the scan is
+    # reported staged/incomplete with no findings claimed — the file
+    # is skipped, not silently treated as clean.
     assert after <= before, f"fd leak: {before} -> {after}"
-    assert report["staged"] is False
+    assert report["staged"] is True
     assert report["findings"] == []
+    assert "staging initialization failed" in (report["reason"] or "")
 
 
 # --- P2: documentation matches the exception contract ----------------------

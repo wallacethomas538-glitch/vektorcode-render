@@ -249,6 +249,15 @@ def scan_bytes(data: bytes, filename: str, av: Antivirus, ctx=None) -> dict:
     A hit quarantines the file (move, never delete) and — when ctx is
     given — raises a sensitive receipt + Aegis flag. Clean staging copies
     are removed (they are our temp copies, not user data).
+
+    Round 2.6 (Big Chat P1): the result is fail-closed on integrity.
+    A scan that did not complete under the required integrity policy
+    is NEVER clean — and never infected either. A staged (incomplete)
+    result, or a completed scan whose integrity is detection-only,
+    returns a distinct "inconclusive" status (clean=False,
+    usable=False): the download is discarded, not stored or executed,
+    and not labeled infected. Only a completed scan with no findings
+    under a full integrity guarantee returns clean=True.
     """
     av.ensure_dirs()
     staging = av.base / "incoming"
@@ -268,7 +277,8 @@ def scan_bytes(data: bytes, filename: str, av: Antivirus, ctx=None) -> dict:
         for f in findings:
             reasons.extend(f.get("reasons", []))
         entry = av.quarantine(staged_path, reasons)
-        result = {"clean": False, "engine": report.get("engine"),
+        result = {"clean": False, "usable": False, "status": "infected",
+                  "engine": report.get("engine"),
                   "findings": findings, "quarantined": entry,
                   "note": "blocked by antivirus scan; quarantined, not stored or executed"}
         if ctx is not None:
@@ -276,11 +286,27 @@ def scan_bytes(data: bytes, filename: str, av: Antivirus, ctx=None) -> dict:
                         {"file": safe_name, "reasons": reasons,
                          "aegis_flag": True}, sensitive=True)
         return result
+    if report.get("staged") or report.get("integrity") == "detection-only":
+        # The scanner did not complete, or it completed only under
+        # detection-only integrity: the file is NOT verified clean.
+        # Discard our temp copy (not user data) and say so plainly.
+        try:
+            staged_path.unlink()
+        except OSError:
+            pass
+        return {"clean": False, "usable": False, "status": "inconclusive",
+                "engine": report.get("engine"),
+                "findings": [], "quarantined": None,
+                "reason": report.get("reason") or "scan incomplete",
+                "note": ("scan could not satisfy the required integrity "
+                         "policy; file discarded, not stored or executed, "
+                         "and not labeled infected")}
     try:
         staged_path.unlink()
     except OSError:
         pass
-    return {"clean": True, "engine": report.get("engine"),
+    return {"clean": True, "usable": True, "status": "clean",
+            "engine": report.get("engine"),
             "findings": [], "quarantined": None}
 
 
@@ -534,6 +560,16 @@ class BotContext:
         scan = scan_bytes(body, Path(url.split("?")[0]).name or "fetch.bin",
                           self.get_antivirus(), ctx=self)
         if not scan["clean"]:
+            if scan.get("status") == "inconclusive":
+                # Round 2.6 (Big Chat P1): an unverified download is
+                # withheld, but it is NOT an infection — say so, and
+                # do not claim anything was quarantined.
+                return {"ok": False, "url": url, "final_url": final_url,
+                        "status": status,
+                        "quarantined": False, "scan": scan,
+                        "error": ("fetched content could not be verified "
+                                  f"(scan inconclusive: {scan.get('reason')}); "
+                                  "discarded")}
             return {"ok": False, "url": url, "final_url": final_url,
                     "status": status,
                     "quarantined": True, "scan": scan,
@@ -792,6 +828,20 @@ def work_antivirus(ctx, task, params):
     av = ctx.get_antivirus()
     report = av.scan(target)
     findings = report.get("findings", [])
+    # Round 2.6 (Big Chat validation 5): the staged/incomplete warning
+    # must reach the caller — a staged scan is not a completed scan
+    # with zero findings. Say so in the status and summary, not just
+    # in the note field.
+    if report.get("staged"):
+        return {"status": "staged",
+                "summary": f"Antivirus scan of {target} via "
+                           f"{report.get('engine')}: incomplete — "
+                           f"{report.get('reason') or 'scan staged'}; "
+                           "no findings claimed",
+                "target": target, "engine": report.get("engine"),
+                "staged": True,
+                "note": report.get("reason"),
+                "findings": [], "quarantined": []}
     quarantined = []
     if params.get("quarantine") and ctx.approved:
         for f in findings:
@@ -800,9 +850,13 @@ def work_antivirus(ctx, task, params):
                                                  f.get("reasons", [])))
             except (ValueError, OSError):
                 pass
+    detection_note = ("; detection-only integrity (see note)"
+                      if report.get("integrity") == "detection-only"
+                      else "")
     return {"status": "completed",
             "summary": f"Antivirus scan of {target} via "
                        f"{report.get('engine')}: {len(findings)} findings"
+                       + detection_note
                        + (f"; {len(quarantined)} quarantined" if quarantined
                           else "; nothing quarantined (report-only)"),
             "target": target, "engine": report.get("engine"),
@@ -850,9 +904,26 @@ def work_aegis(ctx, task, params):
                           "file has multiple hard links; it could alias a "
                           "secret file, so Aegis never scans it")
         report = aegis_mod.scan_file(str(resolved))
+        # Round 2.6 (Big Chat validation 5): aegis.scan_file returns
+        # the engine report as-is, so its staged/integrity warning
+        # must be surfaced here too — never report a staged scan as
+        # a completed scan with zero findings.
+        if report.get("staged"):
+            return {"status": "staged",
+                    "summary": f"Aegis file scan of {path}: incomplete — "
+                               f"{report.get('reason') or 'scan staged'}; "
+                               "no findings claimed",
+                    "staged": True, "note": report.get("reason"),
+                    "findings": []}
+        detection_note = ("; detection-only integrity (see note)"
+                          if report.get("integrity") == "detection-only"
+                          else "")
         return {"status": "completed",
                 "summary": f"Aegis file scan of {path}: "
-                           f"{len(report.get('findings', []))} findings",
+                           f"{len(report.get('findings', []))} findings"
+                           f"{detection_note}",
+                "staged": report.get("staged", False),
+                "note": report.get("reason"),
                 "findings": report.get("findings", [])[:40]}
     action = params.get("action") or task.strip()[:80]
     decision = aegis_gate(action, int(params.get("risk", 3)))
