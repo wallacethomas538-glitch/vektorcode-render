@@ -100,11 +100,15 @@ def security_scan(host: str, checks=("tls", "headers", "exposed_paths", "ports")
 
 
 def scan_file(path: str) -> dict:
-    """Scan a single file with the antivirus engine.
+    """Scan exactly one file with the antivirus engine (round 2.1).
 
-    Antivirus.scan() only accepts directories, so a file path is scanned
-    via its parent directory and findings are filtered to that file.
-    Returns the scan report for that file only. Reports findings;
+    Only the named file is scanned — never its parent directory, so
+    sibling files (including secret-bearing ones) are never opened.
+    Secret-bearing targets are refused by Antivirus.scan_file; callers
+    that scan user files must clear the target first (work_aegis denies
+    secret paths before calling here). A directory target is scanned
+    recursively with secret-bearing files excluded. Returns the scan
+    report for that file (or directory) only. Reports findings;
     quarantine is the caller's job via Antivirus.quarantine — nothing
     here deletes anything.
     """
@@ -113,8 +117,9 @@ def scan_file(path: str) -> dict:
     target = Path(path)
     av = Antivirus()
     if target.is_file():
-        report = av.scan(target.parent)
-        report["findings"] = [f for f in report["findings"]
+        report = av.scan_file(target)
+        # Defense in depth: a single-file scan reports only that file.
+        report["findings"] = [f for f in report.get("findings", [])
                               if f["path"] == str(target)]
         return report
     return av.scan(target)
