@@ -255,13 +255,9 @@ def scan_bytes(data: bytes, filename: str, av: Antivirus, ctx=None) -> dict:
     safe_name = Path(filename or "download.bin").name or "download.bin"
     staged_path = staging / safe_name
     staged_path.write_bytes(data)
-    # Single-file scan of the staged copy only (round 2.1): the staging
-    # directory is never scanned as a whole, so stale staged files are
-    # not re-opened. The staged copy is untrusted bytes we wrote, not a
-    # user secret — it is scanned by content regardless of its remote
-    # filename, so a secret-looking download name cannot skip scanning.
-    report = av._scan_one_file(staged_path)
-    findings = report.get("findings", [])
+    report = av.scan(staging)
+    findings = [f for f in report.get("findings", [])
+                if f.get("path") == str(staged_path)]
     if findings:
         reasons = []
         for f in findings:
@@ -721,18 +717,17 @@ def work_antivirus(ctx, task, params):
     target = (params.get("path") or _extract_path(task)
               or str(REPO_ROOT))
     target = os.path.expanduser(str(target))
-    # Resolved, boundary-checked target used consistently from here on
-    # (round 2.1): the scan machinery receives the resolved path, so a
-    # symlink/traversal spelling cannot redirect the scan elsewhere.
-    resolved = ctx.check_fs_boundary(target, "antivirus")
-    if is_secret_path(resolved):
-        # Secret-bearing targets — file or directory — are denied
-        # outright. Vault maps secret metadata; bots never open secret
-        # files, and the recursive scanners exclude them as well.
+    if Path(target).is_file() and is_secret_path(target):
+        # A directory scan is the AV machinery's job (hashes/reasons
+        # only, never contents in findings); a direct secret-file
+        # target is denied — Vault owns secret metadata.
         ctx._deny(f"antivirus:{target}",
-                  "secret-bearing target; Vault maps secret metadata, "
-                  "bots never open secret files")
-    target = str(resolved)
+                  "secret-bearing file target; Vault maps secret "
+                  "metadata, bots never open secret files")
+    # Scan targets stay inside the filesystem boundary (P1 round 2):
+    # the AV machinery reads file bytes for hashing, so its root is
+    # held to the same boundary as direct reads.
+    ctx.check_fs_boundary(target, "antivirus")
     av = ctx.get_antivirus()
     report = av.scan(target)
     findings = report.get("findings", [])

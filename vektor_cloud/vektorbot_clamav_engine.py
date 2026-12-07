@@ -12,9 +12,8 @@ is installed on the host. Honest by design:
   reporting work unchanged: quarantine still moves files aside and never
   deletes.
 
-Scope: local filesystem only. clamscan runs as a subprocess against explicit
-file arguments the caller validated — never a bare directory, so it cannot
-recurse into files the caller excluded. No network calls from this module, ever.
+Scope: local filesystem only. clamscan runs as a subprocess against a
+directory the caller validated. No network calls from this module, ever.
 Install: `sudo apt install clamav` then `sudo freshclam`.
 """
 import os
@@ -23,14 +22,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .vektorbot_antivirus import is_secret_scan_path, sha256_of
+from .vektorbot_antivirus import sha256_of
 
 # Seconds allowed per clamscan run before we call it stuck and stage it.
 CLAMSCAN_TIMEOUT = 300
-
-# Files handed to one clamscan invocation. Explicit file arguments (not a
-# recursive directory) keep the scan scope exact; batching bounds argv.
-_CLAMSCAN_BATCH = 200
 
 # clamscan prints "<path>: <SignatureName> FOUND" for infected files.
 _FOUND_RE = re.compile(r"^(?P<path>.+?): (?P<sig>.+?) FOUND$")
@@ -50,14 +45,7 @@ class ClamAVEngine:
                 and os.access(self.binary, os.X_OK))
 
     def scan(self, target):
-        """Scan target: a single file, or a directory's non-secret files.
-
-        Secret-bearing files are never handed to clamscan and never
-        hashed (round 2.1). A directory is enumerated first and only
-        its non-secret files are passed as explicit arguments — clamscan
-        never receives the directory itself, so it cannot recurse into
-        secret files on its own. Any FOUND line naming a secret-bearing
-        path is dropped without hashing (defense in depth).
+        """Run clamscan recursively over target.
 
         Returns {"engine": "clamav", "staged": bool, "reason": str|None,
         "findings": [...]}. Never raises on scan problems — problems become
@@ -70,71 +58,43 @@ class ClamAVEngine:
                                "(e.g. `sudo apt install clamav`) and update "
                                "signatures with freshclam"),
                     "findings": []}
-        if target.is_file():
-            if is_secret_scan_path(target):
-                # Defense in depth: a secret-bearing file is never handed
-                # to clamscan, even when named directly.
-                return {"engine": "clamav", "staged": True,
-                        "reason": "staged: secret-bearing file; scanning refused",
-                        "findings": []}
-            files = [target]
-        elif target.is_dir():
-            files = [p for p in sorted(target.rglob("*"))
-                     if p.is_file() and not p.is_symlink()
-                     and not is_secret_scan_path(p)]
-        else:
+        try:
+            proc = subprocess.run(
+                [self.binary, "--no-summary", "-r", str(target)],
+                capture_output=True, text=True, timeout=self.timeout)
+        except subprocess.TimeoutExpired:
             return {"engine": "clamav", "staged": True,
-                    "reason": f"staged: scan target does not exist: {target}",
+                    "reason": f"staged: clamscan timed out after {self.timeout}s",
                     "findings": []}
-        if not files:
-            return {"engine": "clamav", "staged": False,
-                    "reason": ("no scannable files under target "
-                               "(secret-bearing files excluded)"),
+        except OSError as e:
+            return {"engine": "clamav", "staged": True,
+                    "reason": f"staged: could not run clamscan: {e}",
+                    "findings": []}
+        # clamscan exit codes: 0 = clean, 1 = virus found, 2 = error.
+        if proc.returncode not in (0, 1):
+            err = (proc.stderr or "").strip()[:200]
+            return {"engine": "clamav", "staged": True,
+                    "reason": f"staged: clamscan exited with code {proc.returncode}: {err}",
                     "findings": []}
         findings = []
-        for start in range(0, len(files), _CLAMSCAN_BATCH):
-            batch = files[start:start + _CLAMSCAN_BATCH]
+        for line in (proc.stdout or "").splitlines():
+            m = _FOUND_RE.match(line.strip())
+            if not m:
+                continue
+            path = m.group("path")
+            sig = m.group("sig")
             try:
-                proc = subprocess.run(
-                    [self.binary, "--no-summary",
-                     *[str(f) for f in batch]],
-                    capture_output=True, text=True, timeout=self.timeout)
-            except subprocess.TimeoutExpired:
-                return {"engine": "clamav", "staged": True,
-                        "reason": f"staged: clamscan timed out after {self.timeout}s",
-                        "findings": []}
-            except OSError as e:
-                return {"engine": "clamav", "staged": True,
-                        "reason": f"staged: could not run clamscan: {e}",
-                        "findings": []}
-            # clamscan exit codes: 0 = clean, 1 = virus found, 2 = error.
-            if proc.returncode not in (0, 1):
-                err = (proc.stderr or "").strip()[:200]
-                return {"engine": "clamav", "staged": True,
-                        "reason": f"staged: clamscan exited with code {proc.returncode}: {err}",
-                        "findings": []}
-            for line in (proc.stdout or "").splitlines():
-                m = _FOUND_RE.match(line.strip())
-                if not m:
-                    continue
-                path = m.group("path")
-                if is_secret_scan_path(path):
-                    # Never report, never hash a secret-bearing path,
-                    # even if clamscan names one.
-                    continue
-                sig = m.group("sig")
-                try:
-                    digest = sha256_of(Path(path))
-                except OSError:
-                    digest = None
-                findings.append({
-                    "path": path,
-                    "sha256": digest,
-                    "engine": "clamav",
-                    "reasons": [{
-                        "severity": "high",
-                        "reason": f"ClamAV signature match: {sig}",
-                    }],
-                })
+                digest = sha256_of(Path(path))
+            except OSError:
+                digest = None
+            findings.append({
+                "path": path,
+                "sha256": digest,
+                "engine": "clamav",
+                "reasons": [{
+                    "severity": "high",
+                    "reason": f"ClamAV signature match: {sig}",
+                }],
+            })
         return {"engine": "clamav", "staged": False, "reason": None,
                 "findings": findings}

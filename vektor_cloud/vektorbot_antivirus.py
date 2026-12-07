@@ -17,10 +17,6 @@ What it DOES do, safely:
   with engine="auto" or "clamav"); fall back to the builtin hash+heuristic
   scan with an honest note when it is not. A scan is never faked.
 - SHA256 every file under a directory and compare against a local blocklist.
-- Secret-bearing files are never opened by any scan: recursive scans
-  skip them (by name and by secret directory), single-file scans refuse
-  them, and ClamAV is only ever handed non-secret files. Only Vault maps
-  secret metadata, and only via stat.
 - Flag double extensions (report.pdf.exe), executables hiding in temp or
   download folders, MZ/PE headers in files that are not executables, and
   zero-byte files masquerading as documents.
@@ -57,17 +53,6 @@ CONTENT_SUFFIXES = frozenset({
 })
 
 _CHUNK = 65536
-
-
-def is_secret_scan_path(path):
-    """True when a path looks secret-bearing, by the same rules as
-    bots.is_secret_path (the single source of truth — lazy import
-    avoids the bots <-> antivirus import cycle). Scanning machinery
-    must never open such a file: not for hashing, not for heuristics,
-    not for ClamAV. Only Vault maps secret metadata, and only via stat.
-    """
-    from .bots import is_secret_path
-    return is_secret_path(path)
 
 
 def sha256_of(path):
@@ -144,13 +129,7 @@ class Antivirus:
 
     # -- scanning --------------------------------------------------------------
     def scan_directory(self, target):
-        """Hash-scan + heuristic-scan every NON-secret file under target.
-
-        Secret-bearing files are never opened (round 2.1): not hashed,
-        not heuristic-read. A file whose name or location marks it
-        secret (.env, keys, .ssh/.aws/.gnupg, ...) is skipped outright
-        — only Vault maps secret metadata, and only via stat. Returns
-        findings."""
+        """Hash-scan + heuristic-scan every file under target. Returns findings."""
         target = Path(target)
         if not target.is_dir():
             raise ValueError(f"scan target must be a directory: {target}")
@@ -158,8 +137,6 @@ class Antivirus:
         findings = []
         for path in sorted(target.rglob("*")):
             if not path.is_file() or path.is_symlink():
-                continue
-            if is_secret_scan_path(path):
                 continue
             try:
                 digest = sha256_of(path)
@@ -175,60 +152,9 @@ class Antivirus:
                                  "reasons": [{"severity": s, "reason": r} for s, r in reasons]})
         return findings
 
-    def _scan_one_file(self, path, engine="auto"):
-        """Hash + heuristic scan of exactly one explicitly named file,
-        or ClamAV on that one file. No secret-name check here: callers
-        that scan user files (scan_file) enforce it, and scan_bytes
-        uses this directly because the staged copy is untrusted bytes
-        we wrote, not a user secret — its remote filename must not let
-        it skip scanning."""
-        path = Path(path)
-        if engine in ("auto", "clamav"):
-            from .vektorbot_clamav_engine import ClamAVEngine
-            clamav = ClamAVEngine()
-            if clamav.available():
-                return clamav.scan(path)
-            if engine == "clamav":
-                return clamav.scan(path)  # staged: binary missing
-        findings = []
-        try:
-            digest = sha256_of(path)
-        except OSError:
-            return {"engine": "builtin", "staged": False, "reason": None,
-                    "findings": []}
-        reasons = []
-        if digest in self.load_blocklist():
-            reasons.append(("high", "SHA256 matches local blocklist"))
-        reasons.extend(self.heuristic_reasons(path))
-        if reasons:
-            findings.append({"path": str(path), "sha256": digest,
-                             "engine": "builtin",
-                             "reasons": [{"severity": s, "reason": r}
-                                         for s, r in reasons]})
-        note = None
-        if engine == "auto":
-            note = "clamscan not installed; used builtin hash+heuristic scan"
-        return {"engine": "builtin", "staged": False, "reason": note,
-                "findings": findings}
-
-    def scan_file(self, path, engine="auto"):
-        """Scan exactly one file. Secret-bearing targets are refused —
-        a single-file scan names its target deliberately, so the
-        target must have been cleared by the caller (work_aegis and
-        work_antivirus deny secret paths first); this guard keeps the
-        single-file path to the same rule as the recursive scanners.
-        Raises ValueError for secret or non-file targets."""
-        target = Path(path)
-        if not target.is_file():
-            raise ValueError(f"scan target must be a file: {target}")
-        if is_secret_scan_path(target):
-            raise ValueError(
-                f"secret-bearing file; scanning refused: {target}")
-        return self._scan_one_file(target, engine)
-
     # -- engine dispatch: ClamAV when available, builtin fallback --------------
     def scan(self, target, engine="auto"):
-        """Scan target — a single file or a directory — choosing the engine.
+        """Scan target, choosing the engine.
 
         engine="auto" (default): use ClamAV when clamscan is installed,
             otherwise fall back to the builtin hash+heuristic scan with an
@@ -236,19 +162,12 @@ class Antivirus:
             result if clamscan is missing — never a faked scan.
             engine="builtin": skip ClamAV entirely.
 
-        A file target is scanned via scan_file (secret-bearing files
-        refused). A directory target is scanned recursively with
-        secret-bearing files excluded (round 2.1).
-
         Returns {"engine": "clamav"|"builtin", "staged": bool,
         "reason": str|None, "findings": [...]}.
         """
         target = Path(target)
-        if target.is_file():
-            return self.scan_file(target, engine)
         if not target.is_dir():
-            raise ValueError(
-                f"scan target must be a file or directory: {target}")
+            raise ValueError(f"scan target must be a directory: {target}")
         if engine not in ("auto", "clamav", "builtin"):
             raise ValueError(f"unknown engine: {engine!r}")
         if engine in ("auto", "clamav"):
