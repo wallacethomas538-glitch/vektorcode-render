@@ -23,7 +23,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .vektorbot_antivirus import is_secret_scan_path, sha256_of
+from .vektorbot_antivirus import (
+    has_multiple_hard_links, is_secret_scan_path, sha256_of)
 
 # Seconds allowed per clamscan run before we call it stuck and stage it.
 CLAMSCAN_TIMEOUT = 300
@@ -53,11 +54,14 @@ class ClamAVEngine:
         """Scan target: a single file, or a directory's non-secret files.
 
         Secret-bearing files are never handed to clamscan and never
-        hashed (round 2.1). A directory is enumerated first and only
-        its non-secret files are passed as explicit arguments — clamscan
-        never receives the directory itself, so it cannot recurse into
-        secret files on its own. Any FOUND line naming a secret-bearing
-        path is dropped without hashing (defense in depth).
+        hashed (round 2.1). Files with multiple hard links are never
+        handed over either (round 2.2): a hard-link alias can expose a
+        secret file under a harmless name. A directory is enumerated
+        first and only its non-secret, single-link files are passed as
+        explicit arguments — clamscan never receives the directory
+        itself, so it cannot recurse into secret files on its own. Any
+        FOUND line naming a secret-bearing or multi-link path is dropped
+        without hashing (defense in depth).
 
         Returns {"engine": "clamav", "staged": bool, "reason": str|None,
         "findings": [...]}. Never raises on scan problems — problems become
@@ -77,11 +81,17 @@ class ClamAVEngine:
                 return {"engine": "clamav", "staged": True,
                         "reason": "staged: secret-bearing file; scanning refused",
                         "findings": []}
+            if has_multiple_hard_links(target):
+                return {"engine": "clamav", "staged": True,
+                        "reason": ("staged: file has multiple hard links; "
+                                   "scanning refused (could alias a secret file)"),
+                        "findings": []}
             files = [target]
         elif target.is_dir():
             files = [p for p in sorted(target.rglob("*"))
                      if p.is_file() and not p.is_symlink()
-                     and not is_secret_scan_path(p)]
+                     and not is_secret_scan_path(p)
+                     and not has_multiple_hard_links(p)]
         else:
             return {"engine": "clamav", "staged": True,
                     "reason": f"staged: scan target does not exist: {target}",
@@ -89,7 +99,7 @@ class ClamAVEngine:
         if not files:
             return {"engine": "clamav", "staged": False,
                     "reason": ("no scannable files under target "
-                               "(secret-bearing files excluded)"),
+                               "(secret-bearing and multi-link files excluded)"),
                     "findings": []}
         findings = []
         for start in range(0, len(files), _CLAMSCAN_BATCH):
@@ -118,9 +128,9 @@ class ClamAVEngine:
                 if not m:
                     continue
                 path = m.group("path")
-                if is_secret_scan_path(path):
-                    # Never report, never hash a secret-bearing path,
-                    # even if clamscan names one.
+                if is_secret_scan_path(path) or has_multiple_hard_links(path):
+                    # Never report, never hash a secret-bearing or
+                    # multi-link path, even if clamscan names one.
                     continue
                 sig = m.group("sig")
                 try:

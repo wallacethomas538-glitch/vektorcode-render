@@ -20,7 +20,9 @@ What it DOES do, safely:
 - Secret-bearing files are never opened by any scan: recursive scans
   skip them (by name and by secret directory), single-file scans refuse
   them, and ClamAV is only ever handed non-secret files. Only Vault maps
-  secret metadata, and only via stat.
+  secret metadata, and only via stat. Files with multiple hard links are
+  refused the same way (round 2.2): a hard-link alias can expose a secret
+  file under a harmless name, and no filename check can tell them apart.
 - Flag double extensions (report.pdf.exe), executables hiding in temp or
   download folders, MZ/PE headers in files that are not executables, and
   zero-byte files masquerading as documents.
@@ -33,7 +35,9 @@ Scope: local filesystem only. No network calls, ever.
 """
 import hashlib
 import json
+import os
 import shutil
+import stat as statmod
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -68,6 +72,25 @@ def is_secret_scan_path(path):
     """
     from .bots import is_secret_path
     return is_secret_path(path)
+
+
+def has_multiple_hard_links(path):
+    """True when a regular file has more than one hard link (round 2.2).
+
+    A hard-link alias defeats every filename check: `ln .env notes.txt`
+    makes notes.txt the SAME file as .env, and Path.resolve() cannot tell
+    them apart (hard links are not symlinks — there is no "real" name).
+    Any file with st_nlink > 1 could alias a secret-bearing file, so the
+    scanning and reading paths refuse it rather than try to prove which
+    inode it shares. Directories are exempt (their link count counts
+    subdirectories, not aliases). Stat only — the file is never opened.
+    Unstattable paths return False; the caller skips them on open failure.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return statmod.S_ISREG(st.st_mode) and st.st_nlink > 1
 
 
 def sha256_of(path):
@@ -147,10 +170,11 @@ class Antivirus:
         """Hash-scan + heuristic-scan every NON-secret file under target.
 
         Secret-bearing files are never opened (round 2.1): not hashed,
-        not heuristic-read. A file whose name or location marks it
-        secret (.env, keys, .ssh/.aws/.gnupg, ...) is skipped outright
-        — only Vault maps secret metadata, and only via stat. Returns
-        findings."""
+        not heuristic-read. Files with multiple hard links are skipped
+        too (round 2.2): a hard-link alias defeats filename checks, so
+        any file with st_nlink > 1 could be a secret file under a
+        harmless name. Only Vault maps secret metadata, and only via stat.
+        Returns findings."""
         target = Path(target)
         if not target.is_dir():
             raise ValueError(f"scan target must be a directory: {target}")
@@ -159,7 +183,7 @@ class Antivirus:
         for path in sorted(target.rglob("*")):
             if not path.is_file() or path.is_symlink():
                 continue
-            if is_secret_scan_path(path):
+            if is_secret_scan_path(path) or has_multiple_hard_links(path):
                 continue
             try:
                 digest = sha256_of(path)
@@ -217,13 +241,19 @@ class Antivirus:
         target must have been cleared by the caller (work_aegis and
         work_antivirus deny secret paths first); this guard keeps the
         single-file path to the same rule as the recursive scanners.
-        Raises ValueError for secret or non-file targets."""
+        Files with multiple hard links are refused too (round 2.2): a
+        hard-link alias can expose a secret file under a harmless name.
+        Raises ValueError for secret, multi-link, or non-file targets."""
         target = Path(path)
         if not target.is_file():
             raise ValueError(f"scan target must be a file: {target}")
         if is_secret_scan_path(target):
             raise ValueError(
                 f"secret-bearing file; scanning refused: {target}")
+        if has_multiple_hard_links(target):
+            raise ValueError(
+                f"file has multiple hard links; scanning refused "
+                f"(could alias a secret file): {target}")
         return self._scan_one_file(target, engine)
 
     # -- engine dispatch: ClamAV when available, builtin fallback --------------

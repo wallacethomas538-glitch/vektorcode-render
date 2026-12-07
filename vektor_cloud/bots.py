@@ -66,7 +66,7 @@ from vektor_cloud.core import kill_on
 from vektor_cloud.egress import EgressBlocked, guard_url
 from vektor_cloud.receipts import ReceiptLog, redact
 from vektor_cloud.sandbox import Sandbox
-from vektor_cloud.vektorbot_antivirus import Antivirus
+from vektor_cloud.vektorbot_antivirus import Antivirus, has_multiple_hard_links
 from vektor_cloud.vektorbot_fangs import VEKTOR_ALLOWLIST, FangsRunner
 from vektor_cloud.vektorbot_http import PinnedHTTPS
 
@@ -580,7 +580,11 @@ class BotContext:
         secret-bearing targets (by given name OR resolved target,
         symlinks/traversal/~/alternate forms included) are denied to
         every bot for contents, and for metadata to every bot except
-        Vault. Returns the resolved Path."""
+        Vault. Files with multiple hard links are denied for contents
+        too (round 2.2): a hard-link alias can expose a secret file
+        under a harmless name, and no filename check can tell them
+        apart. Metadata-only stat stays allowed — stat opens nothing.
+        Returns the resolved Path."""
         resolved = self.check_fs_boundary(path, what)
         if _is_secret_resolved(resolved) or is_secret_path(path):
             if what == "stat" and self.bot.id == "vault":
@@ -589,6 +593,11 @@ class BotContext:
                        "secret-bearing file; only Vault may stat "
                        "secret files (metadata only), and no bot "
                        "reads secret contents")
+        if (what != "stat" and resolved.is_file()
+                and has_multiple_hard_links(resolved)):
+            self._deny(f"{what}:{path}",
+                       "file has multiple hard links; it could alias a "
+                       "secret file, so no bot reads its contents")
         return resolved
 
     def stat_file(self, path):
@@ -732,6 +741,12 @@ def work_antivirus(ctx, task, params):
         ctx._deny(f"antivirus:{target}",
                   "secret-bearing target; Vault maps secret metadata, "
                   "bots never open secret files")
+    if resolved.is_file() and has_multiple_hard_links(resolved):
+        # Round 2.2: a hard-link alias can expose a secret file under
+        # a harmless name, so a multi-link file target is denied.
+        ctx._deny(f"antivirus:{target}",
+                  "file has multiple hard links; it could alias a "
+                  "secret file, so it is never scanned")
     target = str(resolved)
     av = ctx.get_antivirus()
     report = av.scan(target)
@@ -775,6 +790,12 @@ def work_aegis(ctx, task, params):
             ctx._deny(f"scan_file:{path}",
                       "secret-bearing file; Aegis does not scan secret "
                       "files — Vault maps their metadata only")
+        if Path(path).is_file() and has_multiple_hard_links(path):
+            # Round 2.2: a hard-link alias can expose a secret file
+            # under a harmless name, so Aegis never scans it.
+            ctx._deny(f"scan_file:{path}",
+                      "file has multiple hard links; it could alias a "
+                      "secret file, so Aegis never scans it")
         # Same boundary as direct reads (P1 round 2): scan_file hands
         # the path to the AV machinery, which reads the bytes.
         resolved = ctx.check_fs_boundary(path, "scan_file")
