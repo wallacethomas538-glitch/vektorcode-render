@@ -24,6 +24,7 @@ Safe test doubles and synthetic content only (no real secrets, no live
 ClamAV, no network).
 """
 import hashlib
+import json
 import os
 import stat
 import threading
@@ -254,38 +255,69 @@ def test_open_verified_refuses_hardlink_alias(tmp_path):
 # --- P2: ClamAV staged-file integrity ---------------------------------------
 
 def _make_tampering_fake(script_dir, mode):
-    """Fake clamscan that prints FOUND for every .exe arg, then
-    tampers with the staged file it was given:
-    - 'replace': swap the staged path for a hard link to FAKE_SECRET.
-    - 'modify': overwrite the staged file's bytes in place.
-    - 'clean': no tampering (control)."""
+    """Fake clamscan that prints FOUND for every file arg, then tries
+    to tamper with the staged copy it was given — and records whether
+    each attempt SUCCEEDED in a JSON record next to the script:
+    - 'replace': unlink the staged path, link the secret in its place.
+    - 'modify': overwrite the staged bytes in place (same size, every
+      byte flipped), then restore the original mtime_ns — Big Chat's
+      exact attack (size preserved, mtime restored).
+    - 'clean': no tampering (control).
+    The fake never crashes: every attempt is caught and recorded."""
     script = script_dir / f"tamper_{mode}.py"
+    record_name = f"tamper_{mode}_record.json"
     body = (
         "#!/usr/bin/env python3\n"
-        "import os, sys\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "record = Path(__file__).with_name(%r)\n"
+        "outcome = {}\n"
         "for arg in sys.argv[1:]:\n"
-        "    if arg.endswith('.exe'):\n"
+        "    if arg != '--no-summary':\n"
         "        print(f'{arg}: EICAR-Test FOUND')\n"
     )
     if mode == "replace":
         body += (
             "for arg in sys.argv[1:]:\n"
-            "    if arg.endswith('.exe'):\n"
-            "        os.unlink(arg)\n"
-            "        os.link(os.environ['FAKE_SECRET'], arg)\n"
+            "    if arg != '--no-summary':\n"
+            "        try:\n"
+            "            os.unlink(arg)\n"
+            "            os.link(os.environ['FAKE_SECRET'], arg)\n"
+            "            outcome[arg] = 'replaced'\n"
+            "        except OSError as e:\n"
+            "            outcome[arg] = f'failed: {e}'\n"
         )
     elif mode == "modify":
         body += (
             "for arg in sys.argv[1:]:\n"
-            "    if arg.endswith('.exe'):\n"
-            "        open(arg, 'wb').write(b'tampered bytes, different size')\n"
+            "    if arg != '--no-summary':\n"
+            "        try:\n"
+            "            st = os.stat(arg)\n"
+            "            data = open(arg, 'rb').read()\n"
+            "            tampered = bytes(b ^ 0xFF for b in data)\n"
+            "            open(arg, 'wb').write(tampered)\n"
+            "            os.utime(arg, ns=(st.st_mtime_ns, st.st_mtime_ns))\n"
+            "            outcome[arg] = 'modified'\n"
+            "        except OSError as e:\n"
+            "            outcome[arg] = f'failed: {e}'\n"
         )
-    script.write_text(body)
+    body += (
+        "with open(record, 'w') as f:\n"
+        "    json.dump(outcome, f)\n"
+    )
+    script.write_text(body % record_name)
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
     return script
 
 
-def test_clamav_drops_finding_when_staged_file_replaced(
+def _read_tamper_record(script_dir, mode):
+    rec = script_dir / f"tamper_{mode}_record.json"
+    if not rec.exists():
+        return {}
+    return json.loads(rec.read_text())
+
+
+def test_clamav_memfd_tamper_replace_attempt_fails(
         tmp_path, monkeypatch):
     root = tmp_path / "tree"
     root.mkdir()
@@ -297,13 +329,19 @@ def test_clamav_drops_finding_when_staged_file_replaced(
     script = _make_tampering_fake(tmp_path, "replace")
     engine = ClamAVEngine(binary=str(script))
     report = engine.scan(root)
-    # The staged copy was replaced after clamscan ran: the identity
-    # check must drop the finding rather than report the secret's hash.
+    # Round 2.5: the staged copy is a sealed memfd — the replace
+    # attempt cannot unlink /dev/fd/N, so the finding stands with the
+    # clean bytes' digest, never the secret's.
+    outcome = _read_tamper_record(tmp_path, "replace")
+    assert outcome, "the fake never recorded its tamper attempt"
+    assert all(v.startswith("failed") for v in outcome.values())
     assert report["staged"] is False
-    assert report["findings"] == []
+    assert [f["path"] for f in report["findings"]] == [str(good)]
+    assert report["findings"][0]["sha256"] == hashlib.sha256(
+        b"clean exe").hexdigest()
 
 
-def test_clamav_drops_finding_when_staged_file_modified(
+def test_clamav_memfd_tamper_modify_attempt_fails(
         tmp_path, monkeypatch):
     root = tmp_path / "tree"
     root.mkdir()
@@ -315,9 +353,17 @@ def test_clamav_drops_finding_when_staged_file_modified(
     script = _make_tampering_fake(tmp_path, "modify")
     engine = ClamAVEngine(binary=str(script))
     report = engine.scan(root)
-    # In-place modification changes size/mtime: the finding is dropped.
+    # Round 2.5: the staged copy is a sealed memfd — the in-place
+    # write fails (the memfd cannot be written at all), so the finding
+    # stands with the clean bytes' digest. The size-preserving,
+    # mtime-restoring attack never gets to run.
+    outcome = _read_tamper_record(tmp_path, "modify")
+    assert outcome, "the fake never recorded its tamper attempt"
+    assert all(v.startswith("failed") for v in outcome.values())
     assert report["staged"] is False
-    assert report["findings"] == []
+    assert [f["path"] for f in report["findings"]] == [str(good)]
+    assert report["findings"][0]["sha256"] == hashlib.sha256(
+        b"clean exe").hexdigest()
 
 
 def test_clamav_reports_clean_digest_when_staged_file_untouched(

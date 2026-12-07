@@ -18,6 +18,7 @@ recurse into files the caller excluded. No network calls from this module, ever.
 Install: `sudo apt install clamav` then `sudo freshclam`.
 """
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -37,6 +38,139 @@ _CLAMSCAN_BATCH = 200
 
 # clamscan prints "<path>: <SignatureName> FOUND" for infected files.
 _FOUND_RE = re.compile(r"^(?P<path>.+?): (?P<sig>.+?) FOUND$")
+
+
+# --- Sealed-memfd staging (round 2.5, Big Chat P1) -------------------------
+#
+# A sealed memfd is the immutable staging mechanism: once sealed with
+# F_SEAL_WRITE/SHRINK/GROW/SEAL, the anonymous file cannot be written to
+# by ANY process — not the creator, and not a same-UID scanner subprocess
+# holding the path — so the bytes clamscan examines cannot be modified
+# in place, whatever the metadata says. memfd_create is Linux-only and
+# needs the raw syscall (no stdlib binding); the syscall number is
+# architecture-dependent. When memfd is unavailable the engine falls
+# back to a private file copy (detection only, see _stage_file).
+_MEMFD_CREATE_NR = {
+    "x86_64": 319,
+    "aarch64": 279,
+    "armv7l": 385,
+    "armv6l": 385,
+    "i386": 356,
+    "i686": 356,
+}
+_MFD_ALLOW_SEALING = 0x0002
+_F_ADD_SEALS = 1033
+_F_SEAL_SEAL = 0x0001
+_F_SEAL_SHRINK = 0x0002
+_F_SEAL_GROW = 0x0004
+_F_SEAL_WRITE = 0x0008
+
+
+def _memfd_create(name):
+    """Create an anonymous memfd (Linux). Raises OSError when the
+    platform cannot provide one (non-Linux, old kernel, unknown
+    architecture)."""
+    import ctypes
+    nr = _MEMFD_CREATE_NR.get(platform.machine())
+    if nr is None:
+        raise OSError(
+            f"memfd unavailable: unknown architecture {platform.machine()}")
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.syscall(nr, name.encode("utf-8"), _MFD_ALLOW_SEALING)
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return fd
+
+
+def _seal_memfd(fd):
+    """Seal a memfd against all writes, truncation, and further seals.
+    After this call the memfd is immutable."""
+    import fcntl
+    fcntl.fcntl(fd, _F_ADD_SEALS,
+                _F_SEAL_SEAL | _F_SEAL_SHRINK | _F_SEAL_GROW | _F_SEAL_WRITE)
+
+
+def _write_all(fd, data):
+    """Write every byte (os.write may write partially)."""
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        view = view[n:]
+
+
+def _stage_memfd(orig, vfd):
+    """Stage verified bytes in a sealed memfd. Returns a record or
+    raises OSError (memfd unavailable / write / seal / fstat failed).
+    Never closes vfd (the caller owns it). Closes the memfd on every
+    failed initialization path (round 2.5 P2)."""
+    mfd = _memfd_create(f"clamav-stage-{Path(orig).name}")
+    try:
+        os.lseek(vfd, 0, os.SEEK_SET)
+        while True:
+            chunk = os.read(vfd, 65536)
+            if not chunk:
+                break
+            _write_all(mfd, chunk)
+        _seal_memfd(mfd)
+        os.set_inheritable(mfd, True)
+        rst = os.fstat(mfd)
+        os.lseek(mfd, 0, os.SEEK_SET)
+        pre_digest = sha256_of_fd(mfd)
+    except OSError:
+        try:
+            os.close(mfd)
+        except OSError:
+            pass
+        raise
+    return {
+        "orig": str(orig), "argv_path": f"/dev/fd/{mfd}", "fd": mfd,
+        "dev": rst.st_dev, "ino": rst.st_ino,
+        "size": rst.st_size, "mtime_ns": rst.st_mtime_ns,
+        "pre_digest": pre_digest, "backend": "memfd",
+    }
+
+
+def _stage_file(orig, vfd, stage_dir, index):
+    """Fall back to a private file copy. Returns a record or raises
+    OSError. Never closes vfd. The record descriptor is closed on
+    every failed initialization path (round 2.5 P2: the os.open /
+    os.fstat leak Big Chat flagged).
+
+    Honest scope: this path is DETECTION only, not protection. The
+    round 2.4 identity checks (device/inode/size/mtime) plus the
+    pre/post content digest catch a same-UID writer that modifies the
+    copy — even one that preserves the size and restores the mtime —
+    but a writer that modifies the copy, lets clamscan flag it, and
+    restores the original bytes before the post-scan hash cannot be
+    caught by any after-the-fact check. Only the sealed memfd is
+    genuine protection."""
+    staged = stage_dir / f"{index}_{Path(orig).name}"
+    with open(staged, "wb") as out:
+        os.lseek(vfd, 0, os.SEEK_SET)
+        while True:
+            chunk = os.read(vfd, 65536)
+            if not chunk:
+                break
+            out.write(chunk)
+    os.chmod(staged, 0o600)
+    rfd = os.open(staged, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        rst = os.fstat(rfd)
+        os.lseek(rfd, 0, os.SEEK_SET)
+        pre_digest = sha256_of_fd(rfd)
+    except OSError:
+        try:
+            os.close(rfd)
+        except OSError:
+            pass
+        raise
+    return {
+        "orig": str(orig), "argv_path": str(staged), "fd": rfd,
+        "dev": rst.st_dev, "ino": rst.st_ino,
+        "size": rst.st_size, "mtime_ns": rst.st_mtime_ns,
+        "pre_digest": pre_digest, "backend": "file",
+    }
 
 
 class ClamAVEngine:
@@ -67,13 +201,21 @@ class ClamAVEngine:
 
         Round 2.3 (Big Chat P1): clamscan never receives an original
         path at all. Each file is opened once with open_verified, its
-        verified bytes are copied to a private staging directory the
-        scanner owns, and clamscan is handed only the staged copy — so
-        a path swap between validation and the external scan cannot
-        substitute another file's contents. FOUND lines are mapped back
-        to the original path through the staging map; a line naming a
-        path outside the map (a lying line) is dropped without hashing,
-        and the digest is taken from the staged copy.
+        verified bytes are staged, and clamscan is handed only the
+        staged copy — so a path swap between validation and the
+        external scan cannot substitute another file's contents.
+        FOUND lines are mapped back through the staging map; a line
+        naming a path outside the map (a lying line) is dropped
+        without hashing, and the digest is taken from the staged copy.
+
+        Round 2.5 (Big Chat P1): staging is a sealed memfd when the
+        platform supports it (Linux memfd_create + seals) — the
+        staged bytes are immutable, so a same-UID scanner subprocess
+        cannot modify them in place even while preserving the size
+        and restoring the mtime. A pre/post content digest comparison
+        is the additional detection for the file-copy fallback (used
+        only when memfd is unavailable), honestly labeled
+        detection-only in the result reason.
 
         Returns {"engine": "clamav", "staged": bool, "reason": str|None,
         "findings": [...]}. Never raises on scan problems — problems become
@@ -130,50 +272,50 @@ class ClamAVEngine:
                     "reason": ("no scannable files under target "
                                "(secret-bearing and multi-link files excluded)"),
                     "findings": []}
-        # Round 2.3 (P1): stage verified bytes in a private directory
-        # and hand clamscan only the staged copies — never an original
-        # path, which could be swapped between validation and the scan.
-        # Round 2.4 (P2): each staged copy keeps its own open
-        # descriptor plus its staging-time identity (device, inode,
-        # size, mtime). The reported digest is hashed from that
-        # descriptor, and the staged path is checked against the same
-        # identity before hashing — so a staged file swapped or
-        # modified between the scan and the hash cannot make the
-        # digest describe bytes ClamAV never examined.
+        # Round 2.3 (P1): stage verified bytes and hand clamscan only
+        # the staged copies — never an original path, which could be
+        # swapped between validation and the scan.
+        # Round 2.5 (P1): staging is a SEALED memfd when the platform
+        # supports it. A sealed memfd is immutable — not even the
+        # creator, and not a same-UID scanner subprocess holding the
+        # path, can write to it — so the bytes clamscan examines cannot
+        # be modified in place, whatever the metadata says. clamscan
+        # receives the inherited descriptor as /dev/fd/N. A pre-scan
+        # digest (from the sealed descriptor) is compared with a
+        # post-scan digest; they must match or the finding is dropped
+        # (defense in depth). When memfd is unavailable, staging falls
+        # back to a private file copy with the round 2.4 identity
+        # checks plus the same pre/post digest comparison — that path
+        # is DETECTION only, not protection, and is reported honestly
+        # in the result reason.
         stage_dir = Path(tempfile.mkdtemp(prefix="clamav-stage-"))
         os.chmod(stage_dir, 0o700)
         staged_records = {}
         staged_files = []
+        fallback_used = False
         try:
             for i, orig in enumerate(files):
-                staged = stage_dir / f"{i}_{orig.name}"
                 try:
                     fd, _st = open_verified(orig)
                 except (ValueError, OSError):
                     continue  # fail closed: never stage unverified bytes
                 try:
-                    with open(staged, "wb") as out:
-                        while True:
-                            chunk = os.read(fd, 65536)
-                            if not chunk:
-                                break
-                            out.write(chunk)
-                except OSError:
-                    continue
+                    try:
+                        rec = _stage_memfd(orig, fd)
+                    except OSError:
+                        rec = None
+                    if rec is None:
+                        try:
+                            rec = _stage_file(orig, fd, stage_dir, i)
+                            fallback_used = True
+                        except OSError:
+                            rec = None
                 finally:
                     os.close(fd)
-                os.chmod(staged, 0o600)
-                try:
-                    rfd = os.open(staged, os.O_RDONLY | os.O_NOFOLLOW)
-                    rst = os.fstat(rfd)
-                except OSError:
+                if rec is None:
                     continue
-                staged_records[str(staged)] = {
-                    "orig": str(orig), "fd": rfd,
-                    "dev": rst.st_dev, "ino": rst.st_ino,
-                    "size": rst.st_size, "mtime_ns": rst.st_mtime_ns,
-                }
-                staged_files.append(staged)
+                staged_records[rec["argv_path"]] = rec
+                staged_files.append(rec["argv_path"])
             if not staged_files:
                 return {"engine": "clamav", "staged": False,
                         "reason": ("no scannable files under target "
@@ -191,7 +333,12 @@ class ClamAVEngine:
         if staged_reason is not None:
             return {"engine": "clamav", "staged": True,
                     "reason": staged_reason, "findings": []}
-        return {"engine": "clamav", "staged": False, "reason": None,
+        reason = None
+        if fallback_used:
+            reason = ("staged via private file copy (detection-only "
+                      "integrity: sealed memfd unavailable on this "
+                      "platform — see evidence report section 15)")
+        return {"engine": "clamav", "staged": False, "reason": reason,
                 "findings": findings}
 
     def _run_clamscan(self, staged_files, staged_records):
@@ -200,21 +347,29 @@ class ClamAVEngine:
         map is dropped without hashing (lying line). Before a finding
         is reported, the staged path is checked against the identity
         recorded at staging time (same device + inode, same size and
-        mtime) — a swapped or modified staged copy is dropped — and
-        the digest is hashed from the staged copy's own descriptor,
-        never by reopening the path, so the reported digest describes
-        the exact bytes ClamAV examined.
+        mtime) — a swapped staged copy is dropped — and the content
+        digest taken from the staged descriptor after the scan must
+        equal the pre-scan digest recorded at staging time. For a
+        sealed memfd the content cannot change; for a file-copy
+        fallback the digest comparison is the detection that catches
+        an in-place modification even when the attacker preserved the
+        size and restored the mtime. A digest mismatch drops the
+        finding (fail closed) — modified content can never produce a
+        misleading finding or digest.
         Returns (findings, staged_reason): staged_reason is None on a
         completed run, or the reason the run must be reported staged
         (timeout, clamscan error) instead of a clean scan."""
         findings = []
         for start in range(0, len(staged_files), _CLAMSCAN_BATCH):
             batch = staged_files[start:start + _CLAMSCAN_BATCH]
+            pass_fds = tuple(
+                staged_records[p]["fd"] for p in batch
+                if staged_records[p]["backend"] == "memfd")
             try:
                 proc = subprocess.run(
-                    [self.binary, "--no-summary",
-                     *[str(f) for f in batch]],
-                    capture_output=True, text=True, timeout=self.timeout)
+                    [self.binary, "--no-summary", *batch],
+                    capture_output=True, text=True, timeout=self.timeout,
+                    pass_fds=pass_fds)
             except subprocess.TimeoutExpired:
                 return [], (f"staged: clamscan timed out after "
                             f"{self.timeout}s")
@@ -253,11 +408,20 @@ class ClamAVEngine:
                         or fst.st_mtime_ns != rec["mtime_ns"]):
                     continue  # staged copy was modified in place
                 sig = m.group("sig")
+                # Round 2.5 (P1): the post-scan digest must equal the
+                # pre-scan digest recorded at staging time. Metadata
+                # can be forged (size preserved, mtime restored); the
+                # content digest cannot be forged without restoring
+                # the exact original bytes — and for a sealed memfd
+                # even that is impossible, since the bytes cannot be
+                # written at all.
                 try:
                     os.lseek(rec["fd"], 0, os.SEEK_SET)
                     digest = sha256_of_fd(rec["fd"])
                 except OSError:
-                    digest = None
+                    continue
+                if digest != rec["pre_digest"]:
+                    continue  # staged content changed during the scan
                 findings.append({
                     "path": orig,
                     "sha256": digest,

@@ -113,7 +113,7 @@ def plant_secret_files(root):
 
 def make_fake_clamscan(script_dir, record_name="argv_record.jsonl"):
     """A fake clamscan that records its argv and prints a FOUND line
-    for every .exe argument — plus a lying FOUND line for a secret path
+    for every file argument it is given — plus a lying FOUND line for a secret path
     it was never given, to prove the engine drops it unhashed."""
     script = script_dir / "fake_clamscan.py"
     script.write_text(
@@ -124,7 +124,7 @@ def make_fake_clamscan(script_dir, record_name="argv_record.jsonl"):
         "with open(record, 'a') as f:\n"
         "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
         "for arg in sys.argv[1:]:\n"
-        "    if arg.endswith('.exe'):\n"
+        "    if arg != '--no-summary':\n"
         "        print(f'{arg}: EICAR-Test FOUND')\n"
         "# Lie: report a secret file we were never asked to scan.\n"
         "print(str(Path(sys.argv[2]).parent / '.env') + ': EICAR-Test FOUND')\n"
@@ -244,11 +244,12 @@ def test_clamav_dir_scan_passes_only_nons_secret_files(tmp_path, avbase):
     # original path, secret or not.
     assert str(good) not in argv
     assert str(bad) not in argv
-    staged_exes = sorted(a for a in argv if a.endswith(".exe"))
-    assert len(staged_exes) == 2
-    assert all("clamav-stage-" in a for a in staged_exes)
-    assert any(a.endswith("_clean.exe") for a in staged_exes)
-    assert any(a.endswith("_bad.exe") for a in staged_exes)
+    staged_args = sorted(a for a in argv if a != "--no-summary")
+    assert len(staged_args) == 2
+    # Round 2.5: staged copies are sealed memfds handed over as
+    # /dev/fd/N (file-copy fallback: clamav-stage- temp paths).
+    assert all(a.startswith("/dev/fd/") or "clamav-stage-" in a
+               for a in staged_args)
     for secret in secrets:
         assert str(secret) not in argv
     # Findings map back to the original paths.
@@ -290,8 +291,9 @@ def test_clamav_single_file_scan(tmp_path):
     assert len(records[0]) == 2
     assert records[0][0] == "--no-summary"
     assert records[0][1] != str(target)
-    assert "clamav-stage-" in records[0][1]
-    assert records[0][1].endswith("_bad.exe")
+    # Round 2.5: sealed memfd (/dev/fd/N) or file-copy fallback.
+    assert (records[0][1].startswith("/dev/fd/")
+            or "clamav-stage-" in records[0][1])
 
 
 def test_clamav_batches_many_files(tmp_path):

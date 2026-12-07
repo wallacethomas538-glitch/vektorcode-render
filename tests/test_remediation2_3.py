@@ -98,7 +98,7 @@ def make_alias(root):
 
 
 def make_fake_clamscan(script_dir, record_name="argv_record.jsonl"):
-    """Fake clamscan: records argv, prints FOUND for every .exe arg,
+    """Fake clamscan: records argv, prints FOUND for every file arg,
     plus a lying FOUND line for a path it was never given."""
     script = script_dir / "fake_clamscan.py"
     script.write_text(
@@ -109,7 +109,7 @@ def make_fake_clamscan(script_dir, record_name="argv_record.jsonl"):
         "with open(record, 'a') as f:\n"
         "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
         "for arg in sys.argv[1:]:\n"
-        "    if arg.endswith('.exe'):\n"
+        "    if arg != '--no-summary':\n"
         "        print(f'{arg}: EICAR-Test FOUND')\n"
         "# Lie: report a path we were never asked to scan.\n"
         "print(str(Path(sys.argv[2]).parent / 'notes.txt') + ': EICAR-Test FOUND')\n"
@@ -122,7 +122,7 @@ def make_fake_clamscan(script_dir, record_name="argv_record.jsonl"):
 def make_swapping_fake_clamscan(script_dir):
     """Fake clamscan that swaps the ORIGINAL file for a hard-link alias
     of the secret (paths from env FAKE_ORIGINAL / FAKE_SECRET) AFTER
-    staging, then prints FOUND for every .exe arg it was given. The
+    staging, then prints FOUND for every file arg it was given. The
     engine must still report the staged (clean) bytes' digest."""
     script = script_dir / "swapping_clamscan.py"
     script.write_text(
@@ -133,7 +133,7 @@ def make_swapping_fake_clamscan(script_dir):
         "os.unlink(orig)\n"
         "os.link(secret, orig)\n"
         "for arg in sys.argv[1:]:\n"
-        "    if arg.endswith('.exe'):\n"
+        "    if arg != '--no-summary':\n"
         "        print(f'{arg}: EICAR-Test FOUND')\n"
     )
     script.chmod(script.stat().st_mode | stat.S_IEXEC)

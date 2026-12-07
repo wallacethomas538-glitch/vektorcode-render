@@ -94,7 +94,7 @@ def make_alias(root):
 
 
 def make_fake_clamscan(script_dir, record_name="argv_record.jsonl"):
-    """Fake clamscan: records argv, prints FOUND for every .exe arg,
+    """Fake clamscan: records argv, prints FOUND for every file arg,
     plus a lying FOUND line for the alias path it was never given."""
     script = script_dir / "fake_clamscan.py"
     script.write_text(
@@ -105,7 +105,7 @@ def make_fake_clamscan(script_dir, record_name="argv_record.jsonl"):
         "with open(record, 'a') as f:\n"
         "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
         "for arg in sys.argv[1:]:\n"
-        "    if arg.endswith('.exe'):\n"
+        "    if arg != '--no-summary':\n"
         "        print(f'{arg}: EICAR-Test FOUND')\n"
         "# Lie: report the alias we were never asked to scan.\n"
         "print(str(Path(sys.argv[2]).parent / 'notes.txt') + ': EICAR-Test FOUND')\n"
@@ -216,12 +216,13 @@ def test_clamav_dir_scan_never_receives_alias(tmp_path, avbase):
     assert str(alias) not in argv
     assert str(secret) not in argv
     # Round 2.3: clamscan never receives an ORIGINAL path at all — only
-    # a staged copy in a private directory.
+    # a staged copy (round 2.5: sealed memfd at /dev/fd/N, or a
+    # clamav-stage- file-copy fallback).
     assert str(good) not in argv
-    staged_args = [a for a in argv if a.endswith(".exe")]
+    staged_args = [a for a in argv if a != "--no-summary"]
     assert len(staged_args) == 1
-    assert "clamav-stage-" in staged_args[0]
-    assert staged_args[0].endswith("_clean.exe")
+    assert (staged_args[0].startswith("/dev/fd/")
+            or "clamav-stage-" in staged_args[0])
     # Findings map back to the original path.
     found_paths = {f["path"] for f in report["findings"]}
     assert str(good) in found_paths
@@ -456,9 +457,10 @@ def test_clamav_dir_scan_excludes_when_link_count_unknown(
     # Round 2.3: clamscan receives only the staged copy of the good
     # file — never an original path.
     assert str(good) not in argv
-    staged_args = [a for a in argv if a.endswith(".exe")]
+    staged_args = [a for a in argv if a != "--no-summary"]
     assert len(staged_args) == 1
-    assert staged_args[0].endswith("_clean.exe")
+    assert (staged_args[0].startswith("/dev/fd/")
+            or "clamav-stage-" in staged_args[0])
     found_paths = {f["path"] for f in report["findings"]}
     assert str(target) not in found_paths
     assert str(good) in found_paths

@@ -124,8 +124,10 @@ def open_verified(path):
 
     Returns (fd, stat_result). The caller MUST read from the fd — never
     re-open by path — and close it. Raises ValueError for a multi-link
-    file, a non-regular file, or a symlink (O_NOFOLLOW); raises OSError
-    when the open or the fstat fails (link count unknown: fail closed).
+    file or a non-regular file. A symlink in any component fails the
+    open with OSError (ELOOP from O_NOFOLLOW, or ENOTDIR for a symlinked
+    directory); OSError is also raised when the open or the fstat fails
+    (link count unknown: fail closed).
     """
     # Lexical normalization only — no symlink resolution, so a `..`
     # can never climb out of the walked path.
