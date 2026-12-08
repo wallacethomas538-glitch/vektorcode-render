@@ -547,3 +547,67 @@ def test_creation_lstat_failure_never_opens_or_removes(
     finally:
         os.close(src_fd)
         os.close(dir_fd)
+
+
+# ---------------------------------------------------------------------------
+# Outer-finally early-failure branch (Big Chat Dec 8 gap)
+# ---------------------------------------------------------------------------
+
+def test_outer_finally_content_open_failure_substituted(
+        tmp_path, monkeypatch):
+    """Outer-finally branch (MIXED — real substitution, injected
+    staged-content open failure; the gap Big Chat named Dec 8).
+
+    The staged `content` open fails (EMFILE) AFTER the staging
+    directory was created and opened, so `staged` is still False
+    and the outer-finally `elif not cleanup_done` branch runs.
+    Before failing, the patched open renames the created
+    directory away and plants an empty replacement at the same
+    name. That branch must remove the directory ONLY through the
+    identity-checked helper (expected identity from
+    fstat(stage_fd)): the replacement is not the created
+    directory, so it is left in place and reported, the moved
+    original is untouched, and the original EMFILE propagates
+    (combined error, errno preserved) with the cleanup outcome
+    attached to the chained original."""
+    _src, src_fd, dest_dir, dir_fd, digest = _copy_setup(tmp_path)
+    real_open = os.open
+    state = {}
+
+    def swap_then_fail_content_open(path, *args, **kwargs):
+        if _is_stage(path):
+            state["stage_name"] = os.fspath(path)
+            state["dest_fd"] = kwargs["dir_fd"]
+        elif os.fspath(path) == av._STAGED_NAME:
+            dfd = state["dest_fd"]
+            name = state["stage_name"]
+            os.rename(name, "moved-" + name,
+                      src_dir_fd=dfd, dst_dir_fd=dfd)
+            os.mkdir(name, 0o700, dir_fd=dfd)
+            state["replacement_ino"] = os.lstat(
+                name, dir_fd=dfd).st_ino
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(av.os, "open", swap_then_fail_content_open)
+    try:
+        with pytest.raises(OSError) as excinfo:
+            _copy_fd_verified(src_fd, dir_fd, "out.bin", digest)
+        assert excinfo.value.errno == errno.EMFILE
+        assert "destination cleanup:" in str(excinfo.value)
+        assert "not the created directory" in str(excinfo.value)
+        assert "left in place" in str(excinfo.value)
+        cause = excinfo.value.__cause__
+        assert cause is not None
+        assert hasattr(cause, "cleanup_outcome")
+        assert "not the created directory" in cause.cleanup_outcome
+        assert "location unknown" in cause.cleanup_outcome.lower()
+        replacement = dest_dir / state["stage_name"]
+        assert replacement.is_dir()
+        assert replacement.stat().st_ino == state["replacement_ino"]
+        assert list(replacement.iterdir()) == []
+        assert (dest_dir / ("moved-" + state["stage_name"])).is_dir()
+        assert not (dest_dir / "out.bin").exists()
+    finally:
+        os.close(src_fd)
+        os.close(dir_fd)
