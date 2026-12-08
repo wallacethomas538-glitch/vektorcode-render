@@ -313,9 +313,86 @@ def _write_all(fd, data):
 _STAGED_NAME = "content"
 
 
+def _remove_stage_dir_checked(dest_dir_fd, stage_name, expected_dev,
+                              expected_ino, expect_uid=None,
+                              expect_mode=None):
+    """Remove a staging directory by name ONLY when one fresh
+    lstat names the expected directory (round 2.14, F2).
+
+    The caller supplies the expected (device, inode) and,
+    optionally, the expected owner and mode. This helper takes
+    its OWN fresh lstat immediately before the rmdir and
+    validates every supplied property against that SINGLE
+    snapshot: there is exactly one validation snapshot per
+    removal attempt. If the optional owner and mode are given,
+    they are checked against the same lstat result — no caller
+    performs a separate ownership/mode lstat first.
+
+    When every required check passes, os.rmdir() is called
+    immediately after the lstat (two adjacent syscalls, no
+    intervening I/O). A mismatch, a missing expected identity, a
+    lstat ENOENT, or a rmdir failure returns an explicit warning
+    string describing what was left behind and why. Returns None
+    only when the directory was removed. Never raises.
+
+    RESIDUALS (documented, not hidden):
+    - Linux has no identity-conditioned directory removal.
+      rmdir(2) takes a path, not a descriptor; rmdir through
+      /proc/self/fd fails ENOTDIR in all tested cases, root and
+      nobody, and no rmdir(fd) syscall exists. The check-then-
+      rmdir window is therefore unavoidable and this cleanup is
+      NOT atomic or race-free.
+    - A substitution inside that window can remove an
+      attacker-planted EMPTY directory and affect its metadata.
+      rmdir cannot remove files or non-empty contents
+      (ENOTEMPTY) and fails EBUSY on mount points. A
+      substitution can also produce a false-clean report: the
+      original directory may have been abandoned under another
+      name at an unknown location. Placed-byte integrity does
+      NOT depend on this cleanup: placement is fd-bound (round
+      2.13 E3 placed the verified bytes), so the cleanup race
+      cannot change which inode placement read from. Do not
+      claim that no metadata impact is possible.
+    """
+    if expected_dev is None or expected_ino is None:
+        return ("staging dir not removed (expected identity unknown "
+                "— left in place; location unknown)")
+    try:
+        st = os.lstat(stage_name, dir_fd=dest_dir_fd)
+    except FileNotFoundError:
+        return ("staging dir not removed (not found at its name "
+                "(removed or renamed; original may remain under "
+                "another name, location unknown))")
+    except OSError as exc:
+        return f"staging dir not removed (lstat failed: {exc})"
+    if not statmod.S_ISDIR(st.st_mode):
+        return ("staging dir not removed (entry at its name is not "
+                "the created directory — left in place; original "
+                "may remain under another name, location unknown)")
+    if (st.st_dev, st.st_ino) != (expected_dev, expected_ino):
+        return ("staging dir not removed (entry at its name is not "
+                "the created directory — left in place; original "
+                "may remain under another name, location unknown)")
+    if expect_uid is not None and st.st_uid != expect_uid:
+        return ("staging dir not removed (owner does not match the "
+                "created directory — left in place; location "
+                "unknown)")
+    if (expect_mode is not None
+            and statmod.S_IMODE(st.st_mode) != expect_mode):
+        return ("staging dir not removed (mode does not match the "
+                "created directory — left in place; location "
+                "unknown)")
+    try:
+        os.rmdir(stage_name, dir_fd=dest_dir_fd)
+    except OSError as exc:
+        return f"staging dir not removed ({exc})"
+    return None
+
+
 def _make_private_stage(dest_dir_fd):
     """Create a private staging directory inside the destination
-    parent (round 2.12, Big Chat 2.11 review P1).
+    parent (round 2.12, Big Chat 2.11 review P1; identity
+    capture added round 2.14 for F2).
 
     The directory is mode 0700 and owned by this process, so a
     writer under a DIFFERENT UID cannot create, rename, or
@@ -333,18 +410,72 @@ def _make_private_stage(dest_dir_fd):
     so it is always on the same filesystem as the destination —
     placement from staging can never fail EXDEV.
 
-    Returns (stage_fd, stage_name): a held descriptor for the
-    staging directory (O_RDONLY | O_DIRECTORY | O_NOFOLLOW) and
-    its basename in the destination parent. The caller MUST
-    close stage_fd and remove the directory (see
-    _remove_staging) on every path. Raises OSError when the
-    directory cannot be created or opened.
+    Round 2.14 (F2): the directory's identity is captured with
+    an lstat IMMEDIATELY after mkdir, before any other work, and
+    the descriptor returned by open is required to name that
+    same (device, inode) with this process's UID and mode 0700.
+    If the creation lstat fails, this attempt is abandoned
+    WITHOUT opening, using, or removing the directory: without
+    captured identity no safe verification or cleanup exists,
+    so its location is UNKNOWN (it may still exist at the
+    created name, or it may have been renamed). A new random
+    name is tried; the attempt fails closed when the retry
+    limit is exhausted. Ownership and mode are never accepted
+    as a substitute for the captured identity.
+    _identity_matches() is deliberately NOT used here: it opens
+    the entry and refuses non-regular files, so it cannot verify
+    a directory.
+
+    Returns (stage_fd, stage_name, abandoned_notes): a held
+    descriptor for the staging directory (O_RDONLY | O_DIRECTORY
+    | O_NOFOLLOW), its basename in the destination parent, and a
+    list of warning strings describing directories abandoned by
+    earlier attempts (empty when none). The caller MUST close
+    stage_fd and remove the directory (see _remove_staging) on
+    every path, and MUST surface abandoned_notes. Raises OSError
+    when the directory cannot be created or verified; the
+    accumulated outcomes are attached to that error.
+
+    RESIDUALS (documented, not hidden):
+    - The mkdir -> lstat window is a LIKELIHOOD argument, not a
+      guarantee: an attacker would need sub-microsecond reaction
+      to a random name (inotify delivery plus two syscalls versus
+      our two adjacent syscalls). The ownership/mode check is
+      mitigation, not proof. A swap of our own directory in that
+      gap is a residual; same-UID processes remain out of scope
+      per the module threat model.
+    - Render deployment kernel compatibility is UNKNOWN. The
+      deployment check remains outstanding; do not claim
+      deployment compatibility from CI alone.
     """
+    abandoned_notes = []
     for _attempt in range(10):
         stage_name = f".vektor-stage-{uuid.uuid4().hex[:12]}"
         try:
             os.mkdir(stage_name, 0o700, dir_fd=dest_dir_fd)
         except FileExistsError:
+            continue
+        # Creation-time identity, captured IMMEDIATELY after
+        # mkdir with no other work in between.
+        try:
+            created_st = os.lstat(stage_name, dir_fd=dest_dir_fd)
+        except OSError as exc:
+            abandoned_notes.append(
+                f"staging dir (created as {stage_name}) creation-time "
+                f"identity not captured (lstat failed: {exc}); cleanup "
+                "was not attempted because safe identity verification "
+                "was unavailable; directory location UNKNOWN (it may "
+                "still exist at the created name, or it may have been "
+                "renamed)")
+            continue
+        created_dev = created_st.st_dev
+        created_ino = created_st.st_ino
+        if not statmod.S_ISDIR(created_st.st_mode):
+            abandoned_notes.append(
+                f"staging dir (created as {stage_name}) was replaced "
+                "before its identity could be captured as a directory; "
+                "created directory location UNKNOWN (it may have been "
+                "renamed); entry at the name left in place")
             continue
         try:
             stage_fd = os.open(
@@ -352,13 +483,62 @@ def _make_private_stage(dest_dir_fd):
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                 dir_fd=dest_dir_fd)
         except OSError:
-            try:
-                os.rmdir(stage_name, dir_fd=dest_dir_fd)
-            except OSError:
-                pass
+            warning = _remove_stage_dir_checked(
+                dest_dir_fd, stage_name, created_dev, created_ino,
+                expect_uid=os.geteuid(), expect_mode=0o700)
+            if warning is not None:
+                abandoned_notes.append(warning)
+            _attach_cleanup_outcome(
+                _merge_cleanup_notes(warning, abandoned_notes))
             raise
-        return stage_fd, stage_name
-    raise OSError("could not create a private staging directory")
+        try:
+            opened_st = os.fstat(stage_fd)
+        except OSError as exc:
+            os.close(stage_fd)
+            abandoned_notes.append(
+                f"staging dir (created as {stage_name}) was opened but "
+                f"its identity could not be verified (fstat failed: "
+                f"{exc}); created directory location UNKNOWN (it may "
+                "have been renamed); entry at the name left in place")
+            continue
+        if ((opened_st.st_dev, opened_st.st_ino)
+                != (created_dev, created_ino)):
+            os.close(stage_fd)
+            abandoned_notes.append(
+                f"staging dir (created as {stage_name}) was substituted "
+                "after creation (the opened descriptor names a different "
+                "inode); abandoned original location UNKNOWN (the created "
+                "name may no longer refer to it; it may have been "
+                "renamed); replacement left in place")
+            continue
+        if opened_st.st_uid != os.geteuid():
+            os.close(stage_fd)
+            abandoned_notes.append(
+                f"staging dir (created as {stage_name}) is owned by a "
+                "different UID than this process; abandoned original "
+                "location UNKNOWN; entry at the name left in place")
+            continue
+        if statmod.S_IMODE(opened_st.st_mode) != 0o700:
+            os.close(stage_fd)
+            abandoned_notes.append(
+                f"staging dir (created as {stage_name}) has an "
+                "unexpected mode; abandoned original location UNKNOWN; "
+                "entry at the name left in place")
+            continue
+        return stage_fd, stage_name, abandoned_notes
+    outcome = "; ".join(abandoned_notes) if abandoned_notes else None
+    exc = OSError("could not create a private staging directory"
+                  + (f"; staging outcomes: {outcome}" if outcome else ""))
+    if outcome is not None:
+        try:
+            exc.add_note(f"staging cleanup: {outcome}")
+        except AttributeError:
+            pass
+        try:
+            exc.cleanup_outcome = outcome
+        except (AttributeError, TypeError):
+            pass
+    raise exc
 
 
 def _remove_staging(stage_fd, stage_name, dest_dir_fd, unlink_content,
@@ -390,6 +570,18 @@ def _remove_staging(stage_fd, stage_name, dest_dir_fd, unlink_content,
     identity is given (the staged file was never successfully
     fstat'ed), the entry is unlinked unconditionally, as
     before.
+
+    Round 2.14 (F2): the staging DIRECTORY is removed only
+    through _remove_stage_dir_checked(). The expected identity is
+    taken from os.fstat(stage_fd) AT REMOVAL TIME — the descriptor
+    pins the directory inode and was verified at creation, so
+    this is the strongest identity source. A fresh lstat by name
+    must then name that same directory; a renamed or substituted
+    name is LEFT IN PLACE and reported instead of being removed
+    as if it were ours. ENOENT is reported too (the original may
+    remain under another name at an unknown location). This is
+    not an atomic removal; see _remove_stage_dir_checked for the
+    documented check-to-rmdir residual.
 
     Returns None when everything was removed, else a warning
     string describing what remains. This function never raises:
@@ -425,9 +617,14 @@ def _remove_staging(stage_fd, stage_name, dest_dir_fd, unlink_content,
             except OSError as exc:
                 problems.append(f"staged file not removed ({exc})")
     try:
-        os.rmdir(stage_name, dir_fd=dest_dir_fd)
+        dir_st = os.fstat(stage_fd)
     except OSError as exc:
-        problems.append(f"staging dir not removed ({exc})")
+        problems.append(f"staging dir not removed (fstat failed: {exc})")
+    else:
+        warning = _remove_stage_dir_checked(
+            dest_dir_fd, stage_name, dir_st.st_dev, dir_st.st_ino)
+        if warning is not None:
+            problems.append(warning)
     return "; ".join(problems) if problems else None
 
 
@@ -522,6 +719,19 @@ def _apply_restored_metadata(dest_fd, match):
     return "; ".join(warnings) if warnings else None
 
 
+def _merge_cleanup_notes(outcome, notes):
+    """Combine a staging-cleanup outcome with abandoned-directory
+    notes from _make_private_stage (round 2.14, F2). Returns None
+    when there is nothing to report, so a fully clean path stays
+    warning-free."""
+    parts = []
+    if outcome:
+        parts.append(outcome)
+    if notes:
+        parts.extend(note for note in notes if note)
+    return "; ".join(parts) if parts else None
+
+
 def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
                       _mid_copy_hook=None, _pre_verify_hook=None,
                       _pre_place_hook=None, _post_place_hook=None,
@@ -597,8 +807,11 @@ def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
     SHA-256 of the destination re-read from disk through the held
     descriptor, the (device, inode) of the file actually created,
     and a placement warning string (None when staging was fully
-    removed). Both digests must equal expected_sha256; the caller
-    checks that (or this function raises).
+    removed). Round 2.14 (F2): directories abandoned by staging
+    creation are merged into that warning, so a successful copy
+    never hides an earlier unverified directory. Both digests must
+    equal expected_sha256; the caller checks that (or this
+    function raises).
 
     Raises FileExistsError when dest_name already exists (atomic
     refusal — nothing created at the destination, nothing
@@ -625,8 +838,10 @@ def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
     before staging removal, and receives the staging directory
     descriptor.
     """
-    stage_fd, stage_name = _make_private_stage(dest_dir_fd)
+    stage_fd, stage_name, abandoned_notes = _make_private_stage(
+        dest_dir_fd)
     staged = False
+    cleanup_done = False
     placed_by = None
     created_dev = created_ino = None
     try:
@@ -671,12 +886,26 @@ def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
                         created_dev, created_ino)
                     cleaned = True
                     staged = False
-                    raise ValueError(
+                    cleanup_done = True
+                    cleanup = _merge_cleanup_notes(
+                        outcome, abandoned_notes)
+                    exc = ValueError(
                         "copied bytes failed digest verification "
                         f"(expected {expected_sha256}, stream "
                         f"{stream_digest}, disk {disk_digest}); "
                         f"destination cleanup: "
-                        f"{outcome or 'removed'}")
+                        f"{cleanup or 'removed'}")
+                    if cleanup is not None:
+                        try:
+                            exc.add_note(
+                                f"destination cleanup: {cleanup}")
+                        except AttributeError:
+                            pass
+                        try:
+                            exc.cleanup_outcome = cleanup
+                        except (AttributeError, TypeError):
+                            pass
+                    raise exc
                 if dest_times_ns is not None:
                     os.utime(dfd, ns=dest_times_ns)
             except BaseException:
@@ -686,21 +915,26 @@ def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
                         created_dev, created_ino)
                     staged = False
                     cleaned = True
-                    if outcome is not None:
+                    cleanup_done = True
+                    cleanup = _merge_cleanup_notes(
+                        outcome, abandoned_notes)
+                    if cleanup is not None:
                         # Round 2.12 P2: a failed cleanup is
                         # OBSERVABLE. Attach it to the in-flight
                         # exception (note + attribute) and, when
                         # the original failure is an OSError, raise
                         # a combined error so the outcome also
                         # appears in any message that formats the
-                        # exception. Never report an attempted
+                        # exception. Round 2.14: abandoned-directory
+                        # notes from staging creation are merged in
+                        # the same way. Never report an attempted
                         # cleanup as a successful one.
-                        _attach_cleanup_outcome(outcome)
+                        _attach_cleanup_outcome(cleanup)
                         orig = sys.exc_info()[1]
                         if isinstance(orig, OSError):
                             combined = OSError(
                                 f"copy failed ({orig}); destination "
-                                f"cleanup: {outcome}")
+                                f"cleanup: {cleanup}")
                             combined.errno = orig.errno
                             raise combined from orig
                 raise
@@ -714,6 +948,9 @@ def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
                 stage_fd, stage_name, dest_dir_fd,
                 placed_by == "linkat", created_dev, created_ino)
             staged = False
+            cleanup_done = True
+            placement_warning = _merge_cleanup_notes(
+                placement_warning, abandoned_notes)
             return (stream_digest, disk_digest, created_dev,
                     created_ino, placement_warning)
         finally:
@@ -738,25 +975,47 @@ def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
             # the original exception propagates unchanged.
             outcome = _remove_staging(stage_fd, stage_name, dest_dir_fd,
                                       True, created_dev, created_ino)
-            if outcome is not None:
-                _attach_cleanup_outcome(outcome)
+            cleanup_done = True
+            cleanup = _merge_cleanup_notes(outcome, abandoned_notes)
+            if cleanup is not None:
+                _attach_cleanup_outcome(cleanup)
                 orig = sys.exc_info()[1]
                 if isinstance(orig, OSError):
                     combined = OSError(
                         f"copy failed ({orig}); destination "
-                        f"cleanup: {outcome}")
+                        f"cleanup: {cleanup}")
                     combined.errno = orig.errno
                     raise combined from orig
-        else:
-            # The staged file was placed or already cleaned up,
-            # but the staging directory itself can still exist on
-            # the early-failure path (the staged open failed
-            # before the inner cleanup ran). Remove it; ignore
-            # the outcome — the original exception propagates.
+        elif not cleanup_done:
+            # The staging file was never opened (its os.open raised
+            # before `staged` became true), so only the staging
+            # directory itself can remain. Round 2.14 (F2): remove
+            # it through the identity-checked helper — the held
+            # stage_fd pins the created directory, so a renamed or
+            # substituted name is left alone and reported. Surface
+            # the outcome on the in-flight exception instead of
+            # discarding it.
             try:
-                os.rmdir(stage_name, dir_fd=dest_dir_fd)
-            except OSError:
-                pass
+                dir_st = os.fstat(stage_fd)
+            except OSError as exc:
+                cleanup = _merge_cleanup_notes(
+                    f"staging dir not removed (fstat failed: {exc})",
+                    abandoned_notes)
+            else:
+                warning = _remove_stage_dir_checked(
+                    dest_dir_fd, stage_name,
+                    dir_st.st_dev, dir_st.st_ino)
+                cleanup = _merge_cleanup_notes(
+                    warning, abandoned_notes)
+            if cleanup is not None:
+                _attach_cleanup_outcome(cleanup)
+                orig = sys.exc_info()[1]
+                if isinstance(orig, OSError):
+                    combined = OSError(
+                        f"copy failed ({orig}); destination "
+                        f"cleanup: {cleanup}")
+                    combined.errno = orig.errno
+                    raise combined from orig
         os.close(stage_fd)
 
 
