@@ -8,6 +8,7 @@ import re
 from urllib.error import HTTPError, URLError
 from pathlib import Path
 
+from vektor_cloud import bots as bot_system
 from vektor_cloud import composio_mcp, mcp_client
 from vektor_cloud.aegis import aegis_gate
 from vektor_cloud.sandbox import DEFAULT_TIMEOUT as SANDBOX_TIMEOUT, Sandbox
@@ -935,6 +936,10 @@ def vektor_system_prompt():
 # Setting a tool password is what turns auth enforcement on everywhere.
 AUTH_COOKIE = "vc_auth"
 AUTH_TTL_SECONDS = 30 * 24 * 3600
+# Single-password system: every login is the same account. The subject
+# claim names that account so approvals record WHO (account + session),
+# not just a session fingerprint (Big Chat P1, round 2).
+AUTH_SUBJECT = "owner"
 _PROCESS_SECRET = secrets.token_hex(32)
 HISTORY_LIMIT = 20  # max prior session messages sent as LLM context
 
@@ -952,7 +957,8 @@ def _b64url_decode(text):
 
 
 def issue_auth_token():
-    payload = json.dumps({"exp": int(time.time()) + AUTH_TTL_SECONDS},
+    payload = json.dumps({"exp": int(time.time()) + AUTH_TTL_SECONDS,
+                          "sub": AUTH_SUBJECT},
                          separators=(",", ":")).encode()
     body = _b64url(payload)
     sig = _b64url(hmac.new(_session_secret(), body.encode("ascii"),
@@ -973,6 +979,20 @@ def verify_auth_token(token):
         return False
 
 
+def token_subject(token):
+    """The subject claim of a VALID token, or None. Tokens issued
+    before the subject claim existed carry only `exp` — they still
+    verify (verify_auth_token), they just have no subject."""
+    if not verify_auth_token(token):
+        return None
+    try:
+        body = token.split(".", 1)[0]
+        sub = json.loads(_b64url_decode(body)).get("sub")
+        return sub if isinstance(sub, str) and sub else None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def require_auth(handler):
     """True when the request is allowed.
 
@@ -991,6 +1011,33 @@ def require_auth(handler):
         if part.startswith(AUTH_COOKIE + "="):
             return verify_auth_token(part[len(AUTH_COOKIE) + 1:])
     return False
+
+
+def _approver_identity(handler):
+    """Approver identity for staged bot approvals — derived ONLY from
+    the authenticated session, never from client-supplied fields and
+    never a hardcoded name (Big Chat P0-1). Identity = the token's
+    subject claim + a session fingerprint: `vc-auth:owner:<fp12>`.
+    Legacy tokens without a subject still verify and fall back to a
+    fingerprint-only identity labeled as such: `vc-auth:session:<fp12>`
+    (Big Chat P1, round 2). When auth is disabled (no tool password
+    configured, local dev) the identity says so. Returns None when a
+    password is configured but no valid session is present
+    (require_auth would already have refused)."""
+    cookie = handler.headers.get("Cookie", "") or ""
+    for part in cookie.split(";"):
+        part = part.strip()
+        if part.startswith(AUTH_COOKIE + "="):
+            token = part[len(AUTH_COOKIE) + 1:]
+            if verify_auth_token(token):
+                digest = hashlib.sha256(token.encode()).hexdigest()[:12]
+                subject = token_subject(token)
+                if subject:
+                    return f"vc-auth:{subject}:{digest}"
+                return f"vc-auth:session:{digest}"
+    if not os.environ.get("VEKTORCODE_TOOL_PASSWORD"):
+        return "local-dev-no-auth"
+    return None
 
 def append_shared_file(path, heading, content):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1575,7 +1622,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
         self.wfile.flush()
 
-    def _finish_stream(self, sid, provider, model, message, tools_used, started):
+    def _finish_stream(self, sid, provider, model, message, tools_used, started,
+                       bot_dispatch=None):
         """Persist the streamed reply, log the receipt, emit the done event."""
         latency = round((time.time() - started) * 1000)
         store().add_message(sid, "assistant", message, model, provider)
@@ -1584,7 +1632,8 @@ class Handler(BaseHTTPRequestHandler):
         self._sse({"type": "done", "ok": True, "message": message,
                    "model": model, "provider": provider,
                    "latency_ms": latency, "session_id": sid,
-                   "tools_used": tools_used})
+                   "tools_used": tools_used,
+                   "bot_dispatch": bot_dispatch})
 
     def chat(self, data):
         if self.setting("kill_switch", False):
@@ -1726,12 +1775,41 @@ class Handler(BaseHTTPRequestHandler):
             candidates.append((fpid, fentry[1], fmodel,
                                _provider_endpoint(self, fpid), fkeys, frotate))
 
-        if data.get("stream"):
-            self._chat_stream(sid, candidates, llm_messages, skill_slug)
-            return
-        self._chat_once(sid, candidates, llm_messages, skill_slug)
+        # Bot auto-dispatch (Big Chat P0-3): a chat message that is a
+        # task for a bot actually runs that bot — safe bots execute,
+        # approval bots are staged, pure conversation executes
+        # nothing. The real bot result (or honest staged status) is
+        # grounded into the model context and returned in the
+        # response's bot_dispatch field. Classification stays
+        # deterministic (no extra model call for routing).
+        last_user = next((m.get("content", "") for m in reversed(messages)
+                          if m.get("role") == "user"), "")
+        bot_dispatch = bot_system.chat_dispatch(
+            last_user if isinstance(last_user, str) else "",
+            store=store(), receipt_sink=receipt)
+        if bot_dispatch.get("executed"):
+            llm_messages.append({
+                "role": "system",
+                "content": (
+                    f"[Bot {bot_dispatch['bot']} ran for this message "
+                    f"and returned: {bot_dispatch.get('result_summary', '')} "
+                    f"Present this real result honestly; do not invent "
+                    f"beyond it.]")})
+        elif bot_dispatch.get("status") == "staged_for_approval":
+            llm_messages.append({
+                "role": "system",
+                "content": (
+                    f"[Bot {bot_dispatch['bot']} task was STAGED for "
+                    f"approval (staged_id {bot_dispatch.get('staged_id')}); "
+                    f"it has NOT run. Tell Wallace it awaits his "
+                    f"approval; never claim it executed.]")})
 
-    def _chat_once(self, sid, candidates, llm_messages, skill_slug=None):
+        if data.get("stream"):
+            self._chat_stream(sid, candidates, llm_messages, skill_slug, bot_dispatch)
+            return
+        self._chat_once(sid, candidates, llm_messages, skill_slug, bot_dispatch)
+
+    def _chat_once(self, sid, candidates, llm_messages, skill_slug=None, bot_dispatch=None):
         """Non-streaming chat: try each candidate provider in order.
 
         Within a provider, rotate through its key pool on
@@ -1765,7 +1843,7 @@ class Handler(BaseHTTPRequestHandler):
                     latency = round((time.time() - started) * 1000)
                     store().add_message(sid, "assistant", message, model, provider)
                     receipt("vektor_chat", {"provider": provider, "model": model, "latency_ms": latency, "attempt": attempt + 1})
-                    self.send_json({"ok": True, "message": message, "model": model, "provider": provider, "latency_ms": latency, "session_id": sid, "tools_used": tools_used})
+                    self.send_json({"ok": True, "message": message, "model": model, "provider": provider, "latency_ms": latency, "session_id": sid, "tools_used": tools_used, "bot_dispatch": bot_dispatch})
                     return
                 except EgressBlocked as exc:
                     self.send_json({"ok": False, "error": "Egress blocked: " + str(exc)[:200], "retryable": False, "session_id": sid}, 502); return
@@ -1785,7 +1863,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "LLM unavailable: " + str(exc)[:240], "retryable": True, "session_id": sid}, 502); return
         self.send_json({"ok": False, "error": last_error, "retryable": True, "session_id": sid, "attempts": attempt_errors}, last_status)
 
-    def _chat_stream(self, sid, candidates, llm_messages, skill_slug=None):
+    def _chat_stream(self, sid, candidates, llm_messages, skill_slug=None, bot_dispatch=None):
         """Streaming chat: SSE tokens, with a full-reply fallback.
 
         Tries each candidate provider in order (same fallback as
@@ -1851,7 +1929,7 @@ class Handler(BaseHTTPRequestHandler):
                             message, tools_used = self._resolve_tools(result, endpoint, headers, model, llm_messages, sid, skill_slug)
                             if isinstance(message, str) and message.strip():
                                 self._sse({"type": "delta", "content": message})
-                                self._finish_stream(sid, provider, model, message, tools_used, started)
+                                self._finish_stream(sid, provider, model, message, tools_used, started, bot_dispatch)
                             else:
                                 self._sse({"type": "error", "ok": False, "error": "Provider returned an empty reply", "retryable": True, "session_id": sid})
                             return
@@ -1885,7 +1963,7 @@ class Handler(BaseHTTPRequestHandler):
                             message, tools_used = self._resolve_tools(result, endpoint, headers, model, llm_messages, sid, skill_slug)
                             if isinstance(message, str) and message.strip():
                                 self._sse({"type": "delta", "content": message})
-                                self._finish_stream(sid, provider, model, message, tools_used, started)
+                                self._finish_stream(sid, provider, model, message, tools_used, started, bot_dispatch)
                             else:
                                 self._sse({"type": "error", "ok": False, "error": "Provider returned an empty reply", "retryable": True, "session_id": sid})
                             return
@@ -1893,7 +1971,7 @@ class Handler(BaseHTTPRequestHandler):
                         if not message.strip():
                             self._sse({"type": "error", "ok": False, "error": "Provider returned an empty reply", "retryable": True, "session_id": sid})
                             return
-                        self._finish_stream(sid, provider, model, message, [], started)
+                        self._finish_stream(sid, provider, model, message, [], started, bot_dispatch)
                         return
                 except (HTTPError, URLError, TimeoutError, ValueError, EgressBlocked) as exc:
                     self._sse({"type": "error", "ok": False, "error": "Stream failed: " + str(exc)[:200], "retryable": True, "session_id": sid})
@@ -2065,6 +2143,14 @@ class Handler(BaseHTTPRequestHandler):
             force = query.get("force", ["0"])[0] == "1"
             server = query.get("server", ["composio"])[0]
             self.send_json(mcp_status(server=server, force=force)); return
+        if self.path == "/api/bots":
+            self.send_json(bot_system.roster()); return
+        if self.path == "/api/bots/staged":
+            # Pending staged bot dispatches awaiting approval.
+            # Authenticated only — staged tasks are operational data.
+            if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            self.send_json({"ok": True,
+                            "staged": bot_system.list_staged()}); return
         if self.path == "/api/mcp/servers":
             if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
             self.send_json({"ok": True, "servers": store().mcp_server_list()}); return
@@ -2257,6 +2343,39 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/chat":
             if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
             self.chat(data); return
+        if path == "/api/bots/dispatch":
+            if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            if self.setting("kill_switch", False):
+                self.send_json({"ok": False, "error": "Kill switch is active", "retryable": False}, 423); return
+            task = data.get("task", "")
+            if not isinstance(task, str) or not task.strip() or len(task) > 4000:
+                self.send_json({"ok": False, "error": "task must be 1-4000 characters", "retryable": False}, 400); return
+            params = data.get("params")
+            # NOTE (Big Chat P0-1): any client-supplied "approved" field
+            # is ignored entirely — approval exists only as server-side
+            # staged state consumed via POST /api/bots/approve.
+            result = bot_system.dispatch(
+                task.strip(), bot_id=data.get("bot"),
+                params=params if isinstance(params, dict) else {},
+                store=store(), receipt_sink=receipt)
+            self.send_json(result); return
+        if path == "/api/bots/approve":
+            # Approve AND execute one staged bot dispatch. Authenticated
+            # session only; the approver identity comes from the
+            # session, never from the request body. Single-use,
+            # fingerprint-bound, 10-minute expiry (bots.approve_staged).
+            if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            if self.setting("kill_switch", False):
+                self.send_json({"ok": False, "error": "Kill switch is active", "retryable": False}, 423); return
+            staged_id = data.get("staged_id", "")
+            if not isinstance(staged_id, str) or not staged_id:
+                self.send_json({"ok": False, "error": "staged_id is required", "retryable": False}, 400); return
+            approver = _approver_identity(self)
+            if approver is None:
+                self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            result = bot_system.approve_staged(
+                staged_id, approver, store=store(), receipt_sink=receipt)
+            self.send_json(result, result.get("http_status", 200)); return
         if path == "/api/voice/token":
             self.voice_token(data); return
         if path == "/api/web-search":
@@ -2279,9 +2398,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/receipt":
             # Receipts are the audit trail (shell approvals record the
             # command); unauthenticated callers must not be able to
-            # forge them.
+            # forge them. Authenticated clients still cannot claim an
+            # approval (Big Chat P1, round 2): a client-written receipt
+            # is always recorded approved=False and stamped
+            # source="client_manual" server-side, whatever the client
+            # sent. Server-generated receipts (bot approvals, shell
+            # flow) never pass through here and keep their real
+            # approver.
             if not require_auth(self): self.send_json({"ok":False,"error":"Authentication required"}, 401); return
-            receipt(data.get("action","manual action"), data.get("detail",{}), data.get("sensitive",False), data.get("approved",False)); self.send_json({"ok":True}); return
+            detail = data.get("detail", {})
+            if isinstance(detail, dict):
+                detail = {**detail, "source": "client_manual"}
+            else:
+                detail = {"value": detail, "source": "client_manual"}
+            receipt(data.get("action","manual action"), detail, data.get("sensitive",False), False); self.send_json({"ok":True}); return
         if path == "/api/memory/save":
             # Durable memory (2026-11-07): the old version appended to a
             # file under VEKTOR_STATE/memories — ephemeral on Render, lost

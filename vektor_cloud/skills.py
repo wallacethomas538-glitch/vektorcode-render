@@ -507,7 +507,7 @@ def recover_interrupted_installs(skills_dir, slug=None):
     return {"recovered": recovered, "cleaned": cleaned}
 
 
-def _copy_skill_tree(src, dst):
+def _copy_skill_tree(src, dst, _on_before_dir=None):
     """Copy a skill directory with per-entry checks at copy time (F6,
     follow-up 5). Replaces shutil.copytree + ignore/copy_function:
     that split the traversal into two moments (listing time for the
@@ -522,6 +522,14 @@ def _copy_skill_tree(src, dst):
     chunks (no whole-file read) and opened with O_NOFOLLOW, then
     re-checked by fstat (same device + inode, regular, within cap)
     before a byte is copied.
+
+    The _on_before_dir parameter is a TEST-ONLY seam (round 2.12,
+    Big Chat 2.11 review): when given, it is called with each
+    subdirectory name immediately after that entry is stat-ed as a
+    directory and before it is opened, so a test can pause the
+    traversal deterministically at a boundary instead of assuming
+    a file count will slow the copy enough for a swap to land.
+    It defaults to None and is never passed on production paths.
     """
     src = Path(src)
     dst = Path(dst)
@@ -535,12 +543,12 @@ def _copy_skill_tree(src, dst):
         if not stat.S_ISDIR(st.st_mode):
             raise ValueError(f"not a skill directory: {src}")
         os.mkdir(dst)
-        _copy_skill_dir_fd(dfd, dst)
+        _copy_skill_dir_fd(dfd, dst, _on_before_dir)
     finally:
         os.close(dfd)
 
 
-def _copy_skill_dir_fd(dfd, dst):
+def _copy_skill_dir_fd(dfd, dst, _on_before_dir=None):
     """Copy every entry of an already-open directory (see _copy_skill_tree)."""
     for name in sorted(os.listdir(dfd)):
         try:
@@ -552,6 +560,8 @@ def _copy_skill_dir_fd(dfd, dst):
         if stat.S_ISLNK(mode):
             raise ValueError(f"symlinked entry refused: {name}")
         if stat.S_ISDIR(mode):
+            if _on_before_dir is not None:
+                _on_before_dir(name)
             try:
                 sub = os.open(name,
                               os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
@@ -564,7 +574,7 @@ def _copy_skill_dir_fd(dfd, dst):
                 if not stat.S_ISDIR(fst.st_mode):
                     raise ValueError(f"not a directory: {name}")
                 os.mkdir(target)
-                _copy_skill_dir_fd(sub, target)
+                _copy_skill_dir_fd(sub, target, _on_before_dir)
             finally:
                 os.close(sub)
         elif stat.S_ISREG(mode):
@@ -641,7 +651,8 @@ def _copy_skill_file(dfd, name, pre_stat, target, cap):
         os.close(fd)
 
 
-def install_skill(src_dir, dest_root, slug: str | None = None) -> dict:
+def install_skill(src_dir, dest_root, slug: str | None = None,
+                  _on_before_dir=None) -> dict:
     """Copy a skill directory (SKILL.md + references/ + agents/) into
     ``dest_root/<slug>``. The replacement is validated COMPLETELY
     before anything already installed is touched (F6, follow-up 4):
@@ -659,7 +670,12 @@ def install_skill(src_dir, dest_root, slug: str | None = None) -> dict:
     installs are healed first: a crash between the two renames
     leaves the old install as a backup directory, and
     recover_interrupted_installs restores it before the new install
-    proceeds."""
+    proceeds.
+
+    _on_before_dir is the TEST-ONLY traversal seam from
+    _copy_skill_tree (round 2.12); it defaults to None and is
+    never passed on production paths.
+    """
     src = Path(src_dir)
     slug = slugify(slug or src.name)
     dest_root = Path(dest_root)
@@ -672,7 +688,7 @@ def install_skill(src_dir, dest_root, slug: str | None = None) -> dict:
         staging = dest.parent / f".{dest.name}.staging-{tag}"
         backup = dest.parent / f".{dest.name}.backup-{tag}"
         try:
-            _copy_skill_tree(src, staging)
+            _copy_skill_tree(src, staging, _on_before_dir=_on_before_dir)
             info = _validate_skill_tree(staging)
             if dest.exists() or dest.is_symlink():
                 dest.rename(backup)

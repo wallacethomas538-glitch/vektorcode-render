@@ -279,7 +279,8 @@ def test_bad_url_refused_before_any_network_call(monkeypatch):
         calls.append(1)
         raise AssertionError("no network call may happen for a bad URL")
 
-    monkeypatch.setattr(mcp_client, "urlopen", boom)
+    # The guarded transport's single network seam (urlopen is gone).
+    monkeypatch.setattr(mcp_client, "_request_once", boom)
     status = mcp_client.status(cfg)
     assert status["connected"] is False
     assert "allowlist" in (status["error"] or "")
@@ -321,7 +322,7 @@ def test_unconfigured_server_never_touches_network(monkeypatch):
         calls.append(1)
         raise AssertionError("no network call for an unconfigured server")
 
-    monkeypatch.setattr(mcp_client, "urlopen", boom)
+    monkeypatch.setattr(mcp_client, "_request_once", boom)
     status = mcp_client.status(cfg)
     assert status["configured"] is False
     assert status["connected"] is False
