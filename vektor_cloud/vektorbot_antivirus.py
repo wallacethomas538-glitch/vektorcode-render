@@ -31,6 +31,34 @@ What it DOES do, safely:
 - Report everything in the repo's signed JSON report shape for the
   orchestrator.
 
+THREAT MODEL — UID IS THE ISOLATION BOUNDARY (round 2.13,
+Big Chat 2.12 review P1):
+- The adversary is a process running under a DIFFERENT Unix
+  UID with write access to the destination directory (or any
+  process that can plant entries there). Staging mode 0700
+  keeps such writers out of the staging directory.
+- A hostile process running under the SAME UID is OUT OF
+  SCOPE. A same-UID attacker can already ptrace this
+  process, read /proc/<pid>/fd, and inspect or modify its
+  memory and descriptors — no directory mode or descriptor
+  trick can isolate against it. Mode 0700 is therefore NOT
+  claimed to make staging inaccessible to every other
+  writer: it protects against different-UID writers and
+  against substitution via the destination directory by
+  writers without same-UID access.
+- Placement is nevertheless fd-bound (linkat AT_EMPTY_PATH,
+  round 2.13): the destination entry is created from the
+  held staged-file descriptor itself, never by looking up
+  the staging name — so even a same-UID substitute planted
+  at the staging name cannot cause a wrong inode to be
+  placed. The fd-bound placement is defense in depth, not a
+  same-UID isolation claim.
+- The renameat2 fallback (used only where linkat cannot
+  exist) IS name-based: on such systems a same-UID
+  substitute at the staging name could be placed instead of
+  the verified copy. That limitation is stated at
+  _place_staged, not hidden.
+
 Scope: local filesystem only. No network calls, ever.
 """
 import errno
@@ -289,12 +317,17 @@ def _make_private_stage(dest_dir_fd):
     """Create a private staging directory inside the destination
     parent (round 2.12, Big Chat 2.11 review P1).
 
-    The directory is mode 0700 and owned by this process, so no
-    other user can create, rename, or substitute entries inside
-    it — an attacker with write access to the DESTINATION parent
-    cannot reach into staging. The name carries a random suffix
-    and mkdir retries on collision, so a planted directory or
-    symlink at the name cannot be hijacked (mkdir raises
+    The directory is mode 0700 and owned by this process, so a
+    writer under a DIFFERENT UID cannot create, rename, or
+    substitute entries inside it — an attacker with write
+    access to the DESTINATION parent cannot reach into staging.
+    A hostile process under the SAME UID CAN reach into staging
+    (same-UID processes are out of scope — see the module
+    threat model); placement is fd-bound (linkat AT_EMPTY_PATH,
+    round 2.13) so a substituted staging name still cannot
+    cause a wrong inode to be placed. The name carries a random
+    suffix and mkdir retries on collision, so a planted directory
+    or symlink at the name cannot be hijacked (mkdir raises
     FileExistsError on any existing entry, symlink included).
     The directory is a subdirectory of the destination parent,
     so it is always on the same filesystem as the destination —
@@ -328,15 +361,35 @@ def _make_private_stage(dest_dir_fd):
     raise OSError("could not create a private staging directory")
 
 
-def _remove_staging(stage_fd, stage_name, dest_dir_fd, unlink_content):
+def _remove_staging(stage_fd, stage_name, dest_dir_fd, unlink_content,
+                    expected_dev=None, expected_ino=None):
     """Remove the staged file (only when unlink_content is true —
     after a renameat2 placement there is no staged file left) and
     the staging directory. The staged file is unlinked through
     the HELD staging descriptor, never by a path through the
-    destination parent, so no substitute can be touched: the
-    staging directory is private (0700, this process only) and
-    its descriptor pins the directory inode even if an attacker
-    renames the directory itself.
+    destination parent, so no substitute in the DESTINATION
+    directory can be touched: the staging directory is private
+    (0700, this process only) and its descriptor pins the
+    directory inode even if an attacker renames the directory
+    itself.
+
+    Round 2.13 (Big Chat 2.12 review P1): when the expected
+    staged-file identity is given, the "content" entry is
+    unlinked ONLY when it still names that inode (lstat, no
+    symlink following). A substitute planted at the staging name
+    — a different file, a symlink, a FIFO — is LEFT IN PLACE
+    and reported, never deleted as if it were our file. When
+    the entry is already gone there is nothing to unlink and no
+    problem is reported for it. This identity check is a
+    best-effort preservation of substitutes and evidence inside
+    staging; it is NOT a security boundary — it is itself a
+    check-then-unlink, and a same-UID attacker racing it is
+    out of scope (see the module threat model). The security
+    property (the right bytes are placed) comes from the
+    fd-bound linkat placement, never from this check. When no
+    identity is given (the staged file was never successfully
+    fstat'ed), the entry is unlinked unconditionally, as
+    before.
 
     Returns None when everything was removed, else a warning
     string describing what remains. This function never raises:
@@ -346,10 +399,31 @@ def _remove_staging(stage_fd, stage_name, dest_dir_fd, unlink_content):
     """
     problems = []
     if unlink_content:
-        try:
-            os.unlink(_STAGED_NAME, dir_fd=stage_fd)
-        except OSError as exc:
-            problems.append(f"staged file not removed ({exc})")
+        if expected_dev is not None and expected_ino is not None:
+            try:
+                st = os.stat(_STAGED_NAME, dir_fd=stage_fd,
+                             follow_symlinks=False)
+            except FileNotFoundError:
+                st = None
+            except OSError as exc:
+                problems.append(f"staged file not removed ({exc})")
+                st = None
+            if st is not None:
+                if (st.st_dev, st.st_ino) != (expected_dev, expected_ino):
+                    problems.append(
+                        "staged file not removed (entry substituted "
+                        "— left in place)")
+                else:
+                    try:
+                        os.unlink(_STAGED_NAME, dir_fd=stage_fd)
+                    except OSError as exc:
+                        problems.append(
+                            f"staged file not removed ({exc})")
+        else:
+            try:
+                os.unlink(_STAGED_NAME, dir_fd=stage_fd)
+            except OSError as exc:
+                problems.append(f"staged file not removed ({exc})")
     try:
         os.rmdir(stage_name, dir_fd=dest_dir_fd)
     except OSError as exc:
@@ -357,41 +431,54 @@ def _remove_staging(stage_fd, stage_name, dest_dir_fd, unlink_content):
     return "; ".join(problems) if problems else None
 
 
-def _place_staged(stage_fd, dest_dir_fd, dest_name):
+def _place_staged(dfd, stage_fd, dest_dir_fd, dest_name):
     """Atomically place the verified staged file at its
-    destination name (round 2.12, Big Chat 2.11 review P1).
+    destination name (round 2.12, rewritten round 2.13,
+    Big Chat 2.12 review P1).
 
-    Primary mechanism: renameat2(RENAME_NOREPLACE) from the
-    staging directory to the destination — atomic, refuses an
-    existing destination, and the inode keeps exactly one link
-    throughout. When renameat2 is genuinely unavailable on the
-    platform (non-Linux, unknown architecture, ENOSYS), the
-    fallback is os.link() from staging to the destination, which
-    is likewise atomic and refuses an existing destination
-    (EEXIST); the staging name is then unlinked by the caller.
-    The link fallback leaves the inode with two links only
-    between the link and the staging unlink, both inside
-    _copy_fd_verified before it returns — no surviving alias
-    (unlike the round 2.10 v1 linkat quarantine, where the
+    Primary mechanism (round 2.13): linkat(AT_EMPTY_PATH) from
+    the HELD staged-file descriptor — the destination entry is
+    created from the descriptor itself, never by looking up the
+    staging name. A substitute planted at the staging "content"
+    name after verification therefore cannot cause a wrong inode
+    to be placed: the link always names the verified inode, and
+    the substitute is left alone (see _remove_staging's
+    identity check). If the substitute REPLACED the staging
+    name outright (so the staged inode has no surviving link),
+    the kernel refuses the link with ENOENT and placement fails
+    closed — nothing is placed. The link leaves the inode with
+    two links only between the link and the staging unlink, both
+    inside _copy_fd_verified before it returns — no surviving
+    alias (unlike the round 2.10 v1 linkat quarantine, where the
     ORIGINAL file stayed linked to the quarantined copy and a
     surviving reference could mutate the quarantined bytes).
     Any concurrent observer that happened to see nlink == 2 in
     that window refuses the file under the round 2.2 rule, which
     fails closed.
 
-    Returns "renameat2" or "link". Raises FileExistsError when
-    the destination already exists (atomic refusal — nothing
-    placed, nothing deleted). Raises OSError for any other
-    placement failure.
+    Fallback: when linkat is genuinely unavailable on the
+    platform (non-Linux, unknown architecture, ENOSYS,
+    EOPNOTSUPP), renameat2(RENAME_NOREPLACE) from the staging
+    directory — atomic, refuses an existing destination. ON
+    SUCH SYSTEMS PLACEMENT IS NAME-BASED: a substitute planted
+    at the staging name after verification could be placed
+    instead of the verified copy. That is the documented
+    limitation of the fallback; it applies only where linkat
+    cannot exist. If renameat2 is also unavailable, placement
+    fails closed (Renameat2UnavailableError propagates).
+
+    Returns "linkat" or "renameat2". Raises FileExistsError
+    when the destination already exists (atomic refusal —
+    nothing placed, nothing deleted). Raises OSError for any
+    other placement failure.
     """
     try:
+        _linkat_empty_path(dfd, dest_dir_fd, dest_name)
+        return "linkat"
+    except LinkatUnavailableError:
         _renameat2_noreplace(stage_fd, _STAGED_NAME,
                              dest_dir_fd, dest_name)
         return "renameat2"
-    except Renameat2UnavailableError:
-        os.link(_STAGED_NAME, dest_name, src_dir_fd=stage_fd,
-                dst_dir_fd=dest_dir_fd, follow_symlinks=False)
-        return "link"
 
 
 def _apply_restored_metadata(dest_fd, match):
@@ -454,6 +541,29 @@ def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
     basename. That function is deleted; this one never unlinks
     from the destination directory at all.
 
+    Round 2.13 (Big Chat 2.12 review, P1): placement is now
+    FD-BOUND. The round 2.12 placement still looked the staged
+    file up by its staging-directory name (renameat2, or
+    os.link), so a hostile process under the SAME UID could
+    substitute that name after verification and have the wrong
+    inode placed. Mode 0700 never isolated against same-UID
+    writers — same-UID processes are OUT OF SCOPE (see the
+    module threat model: UID is the isolation boundary, because
+    a same-UID attacker can already ptrace the process and read
+    /proc/<pid>/fd). _place_staged() now links the destination
+    entry from the HELD staged-file descriptor with
+    linkat(AT_EMPTY_PATH), so the staging name is never looked
+    up at all: a substitute planted at that name cannot cause
+    a wrong inode to be placed — when the substitute replaces
+    the staging name outright, the kernel refuses the link
+    (ENOENT, an inode with no surviving entry cannot be
+    linked) and placement fails closed; either way no wrong
+    inode is placed. renameat2 remains only as the fallback
+    where linkat cannot exist, and is documented as
+    name-based there. Cleanup likewise never deletes a
+    substitute: _remove_staging() unlinks the staging entry
+    only when it still names the staged inode.
+
     The flow: _make_private_stage() creates a 0700 staging
     directory inside the destination parent (same filesystem,
     so placement never fails EXDEV) and the copy is created
@@ -465,15 +575,16 @@ def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
     cannot substitute other bytes into the verification, and a
     substituted FIFO can never block the verification (there is
     no reopen at all). On success the staged file is placed
-    with _place_staged() — renameat2(RENAME_NOREPLACE), or
-    os.link() where renameat2 is unavailable — which atomically
-    refuses an existing destination. A substitute planted at the
-    destination name at ANY point before placement causes an
-    atomic EEXIST refusal; the staged file is then removed
-    inside the private staging directory, where no substitute
-    can exist. After placement the destination basename names
-    the created inode BY CONSTRUCTION (the placement itself is
-    the atomic step); no basename unlink ever happens.
+    with _place_staged() — linkat(AT_EMPTY_PATH) from the held
+    descriptor, or renameat2(RENAME_NOREPLACE) where linkat is
+    unavailable — which atomically refuses an existing
+    destination. A substitute planted at the destination name
+    at ANY point before placement causes an atomic EEXIST
+    refusal; the staged file is then removed inside the private
+    staging directory, where no substitute can exist. After
+    placement the destination basename names the created inode
+    BY CONSTRUCTION (the placement itself is the atomic step);
+    no basename unlink ever happens.
 
     Metadata (round 2.11 P2): the file is created with dest_mode
     (fchmod, so the mode is exact regardless of umask) and, when
@@ -497,7 +608,13 @@ def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
     other I/O failure (the staged file is removed first, same
     contract, and the cleanup outcome is ATTACHED to the raised
     error — round 2.12, Big Chat 2.11 review P2: a failed
-    cleanup is never silently discarded).
+    cleanup is never silently discarded). Round 2.13 (Big Chat
+    2.12 review, P2): that reporting also covers failures
+    DURING placement (a hook, _place_staged(), or the
+    post-place hook) — the outer finally captures the staging
+    cleanup outcome and surfaces it the same way, so a
+    placement failure can no longer leave staging artifacts
+    behind without the caller knowing.
 
     The _*_hook parameters are TEST-ONLY seams for deterministic
     race injection (round 2.10/2.11/2.12 test plans). They
@@ -511,6 +628,7 @@ def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
     stage_fd, stage_name = _make_private_stage(dest_dir_fd)
     staged = False
     placed_by = None
+    created_dev = created_ino = None
     try:
         os.lseek(src_fd, 0, os.SEEK_SET)
         h = hashlib.sha256()
@@ -549,7 +667,8 @@ def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
                 if (stream_digest != expected_sha256
                         or disk_digest != expected_sha256):
                     outcome = _remove_staging(
-                        stage_fd, stage_name, dest_dir_fd, True)
+                        stage_fd, stage_name, dest_dir_fd, True,
+                        created_dev, created_ino)
                     cleaned = True
                     staged = False
                     raise ValueError(
@@ -563,7 +682,8 @@ def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
             except BaseException:
                 if not cleaned:
                     outcome = _remove_staging(
-                        stage_fd, stage_name, dest_dir_fd, True)
+                        stage_fd, stage_name, dest_dir_fd, True,
+                        created_dev, created_ino)
                     staged = False
                     cleaned = True
                     if outcome is not None:
@@ -586,12 +706,13 @@ def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
                 raise
             if _pre_place_hook is not None:
                 _pre_place_hook()
-            placed_by = _place_staged(stage_fd, dest_dir_fd, dest_name)
+            placed_by = _place_staged(dfd, stage_fd, dest_dir_fd,
+                                      dest_name)
             if _post_place_hook is not None:
                 _post_place_hook(stage_fd)
             placement_warning = _remove_staging(
                 stage_fd, stage_name, dest_dir_fd,
-                placed_by == "link")
+                placed_by == "linkat", created_dev, created_ino)
             staged = False
             return (stream_digest, disk_digest, created_dev,
                     created_ino, placement_warning)
@@ -600,10 +721,32 @@ def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
     finally:
         if staged:
             # A path that raised before the inner cleanup ran
-            # (e.g. placement refused the destination, or a hook
-            # raised): remove what remains, report nothing
-            # further — the original exception already propagates.
-            _remove_staging(stage_fd, stage_name, dest_dir_fd, True)
+            # (a hook, _place_staged(), or the post-place hook
+            # raised). Round 2.13 (Big Chat 2.12 review P2):
+            # the old code called _remove_staging() here and
+            # DISCARDED its return value, so a placement failure
+            # could leave staging artifacts behind with no
+            # warning to the caller. Capture the outcome and
+            # surface it the same way the generic failure path
+            # does: attach it to the in-flight exception (note
+            # + attribute) and, when that exception is an
+            # OSError, raise a combined error so the outcome
+            # also appears in any message that formats the
+            # exception. The original error stays identifiable
+            # (chained, errno preserved). When cleanup
+            # succeeded (outcome None) nothing is attached and
+            # the original exception propagates unchanged.
+            outcome = _remove_staging(stage_fd, stage_name, dest_dir_fd,
+                                      True, created_dev, created_ino)
+            if outcome is not None:
+                _attach_cleanup_outcome(outcome)
+                orig = sys.exc_info()[1]
+                if isinstance(orig, OSError):
+                    combined = OSError(
+                        f"copy failed ({orig}); destination "
+                        f"cleanup: {outcome}")
+                    combined.errno = orig.errno
+                    raise combined from orig
         else:
             # The staged file was placed or already cleaned up,
             # but the staging directory itself can still exist on
@@ -702,6 +845,91 @@ def _renameat2_noreplace(src_dir_fd, src_name, dst_dir_fd, dst_name):
         err = ctypes.get_errno()
         if err == errno.ENOSYS:
             raise Renameat2UnavailableError(err, os.strerror(err))
+        if err == errno.EEXIST:
+            raise FileExistsError(err, os.strerror(err))
+        raise OSError(err, os.strerror(err))
+    return None
+
+
+# --- linkat(AT_EMPTY_PATH) (round 2.13) ------------------------------------
+#
+# linkat with an empty oldpath and AT_EMPTY_PATH creates a hard
+# link for the file referred to by the descriptor itself — the
+# staging-directory name is never looked up. It needs the raw
+# syscall (no stdlib binding); the syscall number is
+# architecture-dependent, same pattern as renameat2 above.
+_LINKAT_NR = {
+    "x86_64": 265,
+    "aarch64": 37,
+}
+_AT_EMPTY_PATH = 0x1000
+
+
+class LinkatUnavailableError(OSError):
+    """Raised only when linkat(AT_EMPTY_PATH) cannot exist on
+    this platform: not Linux, unknown architecture, or the
+    syscall failed with ENOSYS or EOPNOTSUPP. It is a documented
+    CAPABILITY-unavailable condition — the only linkat failure
+    that permits the renameat2 fallback (round 2.13, same
+    pattern as Renameat2UnavailableError). Any other syscall
+    failure (EEXIST, EPERM, EACCES, ...) is an operational
+    result the caller must handle explicitly, not a capability
+    question. It subclasses OSError so existing except OSError
+    handlers still catch it; callers that must distinguish the
+    two catch this class first.
+
+    RESIDUAL (round 2.13): on filesystems with no hard-link
+    operation (e.g. FAT), vfs_link returns EPERM, not
+    EOPNOTSUPP — linkat is genuinely unavailable there, but
+    this wrapper does NOT map EPERM to unavailable, so
+    placement fails closed on such filesystems instead of
+    falling back to renameat2 (which would have worked).
+    EPERM is deliberately not mapped: it is also the errno
+    for policy denials, and silently downgrading to name-based
+    placement on a policy denial would weaken the fd-bound
+    guarantee without the caller knowing."""
+
+
+def _linkat_empty_path(fd, dst_dir_fd, dst_name):
+    """Create a hard link at dst_name for the file referred to
+    by the held descriptor fd (round 2.13, Big Chat 2.12
+    review P1). linkat(2) with an empty oldpath and
+    AT_EMPTY_PATH links the descriptor itself — the staging
+    name is never looked up, so a substitute planted at that
+    name after verification cannot cause a wrong inode to be
+    placed. Returns None on success. Raises
+    LinkatUnavailableError only when the platform genuinely
+    cannot provide linkat: non-Linux OS, unknown architecture,
+    ENOSYS, EOPNOTSUPP. Raises FileExistsError when the
+    destination exists (atomic refusal — nothing placed).
+    Raises OSError for any other failure. The syscall number
+    is architecture-dependent; an unknown architecture raises
+    instead of guessing a number.
+
+    Observed kernel behavior (verified by probe, round 2.13):
+    linkat refuses with ENOENT when the descriptor's inode has
+    no surviving directory entry (nlink == 0) — so if the
+    staging name was replaced after verification, placement
+    fails closed with ENOENT instead of placing anything. The
+    substitute is never placed; the cleanup outcome is
+    reported by the caller."""
+    import ctypes
+    if sys.platform != "linux":
+        raise LinkatUnavailableError(
+            "linkat unavailable: not Linux "
+            f"(sys.platform={sys.platform!r})")
+    nr = _LINKAT_NR.get(platform.machine())
+    if nr is None:
+        raise LinkatUnavailableError(
+            "linkat unavailable: unknown architecture "
+            f"{platform.machine()}")
+    libc = ctypes.CDLL(None, use_errno=True)
+    ret = libc.syscall(nr, fd, b"", dst_dir_fd,
+                       dst_name.encode("utf-8"), _AT_EMPTY_PATH)
+    if ret < 0:
+        err = ctypes.get_errno()
+        if err in (errno.ENOSYS, errno.EOPNOTSUPP):
+            raise LinkatUnavailableError(err, os.strerror(err))
         if err == errno.EEXIST:
             raise FileExistsError(err, os.strerror(err))
         raise OSError(err, os.strerror(err))
@@ -1022,15 +1250,21 @@ class Antivirus:
         destination directory. A surviving hard link would share
         the inode, so a surviving link or an already-open writable
         descriptor could modify the "quarantined" bytes after
-        verification — that is why placement is renameat2 on
-        Linux (no link at all) and why the link fallback, used
-        only where renameat2 is unavailable, removes the staging
-        name before _copy_fd_verified returns, leaving exactly
-        one link and no surviving alias. The copy is digest-verified (stream
-        digest of the bytes written, plus a re-read from disk, both
-        against the verified digest) BEFORE the original path is
-        unlinked, and a failed verification deletes the copy and
-        fails closed. When the caller supplies the digest of the
+        verification — that is why placement is linkat(AT_EMPTY_PATH)
+        from the held staged-file descriptor on Linux (round 2.13:
+        fd-bound — the destination entry is created from the
+        descriptor itself, never by looking up the staging name),
+        and why the renameat2 fallback, used only where linkat is
+        unavailable, is documented as name-based. Either way the
+        staged entry leaves exactly one link and no surviving
+        alias: after a linkat placement the staging name is
+        unlinked before _copy_fd_verified returns; after a
+        renameat2 placement the staging name was moved away. The
+        copy is digest-verified (stream digest of the bytes
+        written, plus a re-read from disk, both against the
+        verified digest) BEFORE the original path is unlinked,
+        and a failed verification deletes the copy and fails
+        closed. When the caller supplies the digest of the
         object it actually scanned, a mismatch refuses the copy
         (ValueError, fail closed, nothing copied, nothing
         recorded).
@@ -1246,7 +1480,12 @@ class Antivirus:
         left untouched. The round 2.11 _safe_remove_created()
         is deleted — POSIX has no unlink-by-inode, so its
         "never unlink a substitute" guarantee was stronger than
-        the syscalls allow.
+        the syscalls allow. Round 2.13 (Big Chat 2.12 review,
+        P1): placement is fd-bound (linkat AT_EMPTY_PATH from
+        the held staged-file descriptor), so even a same-UID
+        substitute planted at the staging name cannot cause a
+        wrong inode to be placed; the renameat2 fallback where
+        linkat cannot exist is documented as name-based.
 
         Metadata contract (round 2.11, Big Chat 2.10 review P2):
         restore re-applies the mode and timestamps recorded in

@@ -92,10 +92,11 @@ def _quarantine_and_swap(tmp_path, avbase):
 def _exdev_for_move_only(entry_name):
     """A _renameat2_noreplace stand-in that fails ONLY the restore
     move with EXDEV (cross-filesystem quarantine -> destination).
-    Placement inside the destination parent is same-filesystem
-    and must use the real syscall: the round 2.12 helper places
-    from private staging via renameat2, so a blanket EXDEV patch
-    would break placement instead of simulating the move."""
+    The round 2.13 helper places from the held staged-file
+    descriptor via linkat(AT_EMPTY_PATH) and never calls
+    _renameat2_noreplace for placement, so the selective patch
+    only affects the restore move; any other renameat2 caller
+    still uses the real syscall."""
     from vektor_cloud import vektorbot_antivirus as _avmod
     real = _avmod._renameat2_noreplace
 

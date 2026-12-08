@@ -45,7 +45,7 @@ import stat
 import pytest
 
 from vektor_cloud.vektorbot_antivirus import (
-    Antivirus, Renameat2UnavailableError, _copy_fd_verified)
+    Antivirus, LinkatUnavailableError, _copy_fd_verified)
 
 
 def _copy_setup(tmp_path):
@@ -94,10 +94,11 @@ def _quarantine_and_swap(tmp_path, avbase):
 def _exdev_for_move_only(entry_name):
     """A _renameat2_noreplace stand-in that fails ONLY the restore
     move with EXDEV (cross-filesystem quarantine -> destination).
-    Placement inside the destination parent is same-filesystem
-    and must use the real syscall: the round 2.12 helper places
-    from private staging via renameat2, so a blanket EXDEV patch
-    would break placement instead of simulating the move."""
+    The round 2.13 helper places from the held staged-file
+    descriptor via linkat(AT_EMPTY_PATH) and never calls
+    _renameat2_noreplace for placement, so the selective patch
+    only affects the restore move; any other renameat2 caller
+    still uses the real syscall."""
     from vektor_cloud import vektorbot_antivirus as _avmod
     real = _avmod._renameat2_noreplace
 
@@ -181,20 +182,20 @@ def test_restore_post_placement_swap_fails_closed_no_unlink(
     assert "placement_warning" not in rec
 
 
-def test_link_fallback_placement(tmp_path, monkeypatch):
-    """T22c (SIMULATED trigger — renameat2 unavailable; ACTUAL
-    placement). Where renameat2 cannot exist, placement falls
-    back to os.link(): the file lands at the destination with
-    exactly one link, correct digests, and no staging directory
-    left behind."""
+def test_renameat2_fallback_placement(tmp_path, monkeypatch):
+    """T22c (SIMULATED trigger — linkat unavailable; ACTUAL
+    placement). Round 2.13: linkat(AT_EMPTY_PATH) is the primary
+    placement mechanism; where it cannot exist, placement falls
+    back to renameat2(RENAME_NOREPLACE): the file lands at the
+    destination with exactly one link, correct digests, and no
+    staging directory left behind."""
     _src, src_fd, dest_dir, dir_fd, digest = _copy_setup(tmp_path)
 
     def raise_unavailable(*_args, **_kwargs):
-        raise Renameat2UnavailableError(
-            "renameat2 unavailable: test")
+        raise LinkatUnavailableError("linkat unavailable: test")
 
     monkeypatch.setattr(
-        "vektor_cloud.vektorbot_antivirus._renameat2_noreplace",
+        "vektor_cloud.vektorbot_antivirus._linkat_empty_path",
         raise_unavailable)
     try:
         stream, disk, dev, ino, warning = _copy_fd_verified(
