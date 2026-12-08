@@ -64,6 +64,16 @@ CONTENT_SUFFIXES = frozenset({
 
 _CHUNK = 65536
 
+# O_NOATIME suppresses atime updates from reads through the opened
+# descriptor. The restore path reads the destination to verify it
+# and then sets its atime explicitly; without O_NOATIME the
+# verification read itself generates a relatime update that the
+# kernel may land after the utime, so the restored atime drifts
+# forward by the scan-to-restore interval (observed: exact at
+# restore time, +~2 ms within 50 ms). Linux-only; 0 elsewhere
+# (atime preservation is then best-effort on that platform).
+_O_NOATIME = getattr(os, "O_NOATIME", 0)
+
 
 def is_secret_scan_path(path):
     """True when a path looks secret-bearing, by the same rules as
@@ -272,67 +282,224 @@ def _write_all(fd, data):
         view = view[n:]
 
 
-def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
-                      _mid_copy_hook=None):
-    """Copy bytes from an open source descriptor into a new,
-    exclusively created file (round 2.10). The copy is read from
-    the descriptor — never from a path — so a path swap during the
-    copy cannot substitute other bytes. The destination is created
-    with O_CREAT | O_EXCL (mode 0600) via the held destination
-    directory descriptor; fsync runs before verification.
+def _safe_remove_created(dest_dir_fd, dest_name, exp_dev, exp_ino,
+                         _pre_cleanup_hook=None):
+    """Remove a file this code created, without ever unlinking a
+    substitute (round 2.11, Big Chat 2.10 review P1).
 
-    Returns (stream_digest, disk_digest): the SHA-256 of the bytes
-    written, and the SHA-256 of the destination re-read from disk
-    by descriptor. Both must equal expected_sha256; the caller
-    checks that (or this function raises).
+    Safe-cleanup contract: the basename is unlinked ONLY if it
+    still names the created inode (checked with
+    _identity_matches through the held directory descriptor).
+    If it does not, the created file was replaced or renamed
+    away: the directory is scanned for any remaining name of
+    the created (device, inode) pair and those names are
+    unlinked. A name resolving to a different inode — a
+    substitute, a symlink, a non-regular file — is never
+    touched.
+
+    Returns a short outcome string for the audit record:
+    "removed", "removed: N other name(s)", "already gone", or a
+    "failed: ..."/"scan failed: ..." note. The scan identifies
+    by (device, inode); inode reuse in the microsecond window
+    between a replacement and the scan could theoretically
+    misidentify a newly created file — accepted as a negligible
+    residual, documented here rather than hidden.
+
+    The _pre_cleanup_hook is a TEST-ONLY seam: it runs before
+    the identity check so a test can swap the basename during
+    cleanup. A hook that raises is ignored — cleanup proceeds.
+    This function is written not to raise.
+    """
+    if _pre_cleanup_hook is not None:
+        try:
+            _pre_cleanup_hook()
+        except Exception:
+            pass
+    matched, _nlink = _identity_matches(
+        dest_dir_fd, dest_name, exp_dev, exp_ino)
+    if matched:
+        try:
+            os.unlink(dest_name, dir_fd=dest_dir_fd)
+        except OSError as exc:
+            return f"failed: {exc}"
+        return "removed"
+    found = []
+    try:
+        with os.scandir(dest_dir_fd) as it:
+            for de in it:
+                try:
+                    st = de.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if ((st.st_dev, st.st_ino) == (exp_dev, exp_ino)
+                        and statmod.S_ISREG(st.st_mode)):
+                    found.append(de.name)
+    except OSError as exc:
+        return f"scan failed: {exc}"
+    removed = 0
+    for name in found:
+        try:
+            os.unlink(name, dir_fd=dest_dir_fd)
+            removed += 1
+        except OSError:
+            continue
+    if removed:
+        return f"removed: {removed} other name(s)"
+    return "already gone"
+
+
+def _apply_restored_metadata(dest_fd, match):
+    """Reapply recorded mode and timestamps to a held destination
+    descriptor (round 2.11, Big Chat 2.10 review P2). Returns a
+    warning string, or None when everything applied.
+
+    Ownership, ACLs and extended attributes are NOT restored:
+    ownership needs privileges this process does not have (the
+    restored file is owned by the restoring process's user), and
+    ACLs/xattrs were never recorded. A filesystem that rejects a
+    supported item is reported in the returned warning, not
+    hidden. Entries recorded before round 2.11 carry no mode or
+    timestamps; those are skipped and the warning says so."""
+    warnings = []
+    mode = match.get("mode")
+    if mode is not None:
+        try:
+            # Only fchmod when the mode actually differs: on
+            # tmpfs, fchmod refreshes atime to now (observed),
+            # which would clobber the utime below. When the mode
+            # already matches (e.g. a 0600 quarantine copy restored
+            # as 0600), skip it.
+            if statmod.S_IMODE(os.fstat(dest_fd).st_mode) != mode:
+                os.fchmod(dest_fd, mode)
+        except OSError as exc:
+            warnings.append(f"mode {oct(mode)} not applied ({exc})")
+    else:
+        warnings.append("no recorded mode; destination keeps its "
+                        "current mode")
+    atime_ns = match.get("atime_ns")
+    mtime_ns = match.get("mtime_ns")
+    if atime_ns is not None and mtime_ns is not None:
+        try:
+            os.utime(dest_fd, ns=(atime_ns, mtime_ns))
+        except OSError as exc:
+            warnings.append(f"timestamps not applied ({exc})")
+    else:
+        warnings.append("no recorded timestamps; destination keeps "
+                        "its current times")
+    return "; ".join(warnings) if warnings else None
+
+
+def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
+                      _mid_copy_hook=None, _pre_verify_hook=None,
+                      _pre_cleanup_hook=None, dest_mode=0o600,
+                      dest_times_ns=None):
+    """Copy bytes from an open source descriptor into a new,
+    exclusively created file (round 2.10, rewritten round 2.11).
+
+    Round 2.11 (Big Chat 2.10 review, P1): verification is BOUND
+    to the inode actually created. The destination descriptor is
+    held open through the whole operation — it is never closed
+    and reopened by basename. After fsync the descriptor is
+    rewound and hashed FROM THE DESCRIPTOR ITSELF, so a path swap
+    during the operation cannot substitute other bytes into the
+    verification, and a substituted FIFO can never block the
+    verification (there is no reopen at all). The destination is
+    created with O_RDWR | O_CREAT | O_EXCL (read-write so the
+    held descriptor can be hashed) via the held destination
+    directory descriptor; fsync runs before verification. The
+    open also carries O_NOATIME where the platform has it, so
+    the disk-hash read does not generate a relatime update that
+    could land after a later explicit utime and drift the
+    restored atime.
+
+    Metadata (round 2.11 P2): the file is created with dest_mode
+    (fchmod, so the mode is exact regardless of umask) and, when
+    dest_times_ns is given, its timestamps are set from the held
+    descriptor after verification. Defaults are mode 0600 and no
+    timestamp change (quarantine copies are content-only).
+
+    Returns (stream_digest, disk_digest, created_dev, created_ino):
+    the SHA-256 of the bytes written, the SHA-256 of the
+    destination re-read from disk through the held descriptor,
+    and the (device, inode) of the file actually created. Both
+    digests must equal expected_sha256; the caller checks that
+    (or this function raises).
 
     Raises FileExistsError when dest_name already exists (atomic
     refusal — nothing created, nothing deleted). Raises ValueError
-    on a digest mismatch (the partial destination is deleted
-    first). Raises OSError on any other I/O failure (the partial
-    destination is deleted first)."""
+    on a digest mismatch (the created file is removed first, by
+    the safe-cleanup contract below, and the cleanup outcome is
+    in the message). Raises OSError on any other I/O failure (the
+    created file is removed first, same contract).
+
+    Safe-cleanup contract (round 2.11 P1): on ANY failure the
+    created file is removed by _safe_remove_created() — the
+    basename is unlinked only if it still names the created
+    inode; otherwise the directory is scanned for remaining
+    names of that inode. A substitute is never unlinked and no
+    created artifact is left unaccounted.
+
+    The _*_hook parameters are TEST-ONLY seams for deterministic
+    race injection (round 2.10/2.11 test plans). They default to
+    None and are never passed on production paths.
+    _pre_verify_hook runs after fsync, before the disk hash.
+    _pre_cleanup_hook runs at the start of safe cleanup.
+    """
     os.lseek(src_fd, 0, os.SEEK_SET)
     h = hashlib.sha256()
     dfd = os.open(dest_name,
-                  os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
-                  dir_fd=dest_dir_fd)
+                  os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOATIME,
+                  dest_mode, dir_fd=dest_dir_fd)
     try:
-        first = True
-        while True:
-            chunk = os.read(src_fd, _CHUNK)
-            if not chunk:
-                break
-            h.update(chunk)
-            _write_all(dfd, chunk)
-            if first and _mid_copy_hook is not None:
-                first = False
-                _mid_copy_hook()
-        os.fsync(dfd)
-    except BaseException:
-        os.close(dfd)
+        created_st = os.fstat(dfd)
+        created_dev, created_ino = created_st.st_dev, created_st.st_ino
+        cleaned = False
         try:
-            os.unlink(dest_name, dir_fd=dest_dir_fd)
-        except OSError:
-            pass
-        raise
-    os.close(dfd)
-    stream_digest = h.hexdigest()
-    rfd = os.open(dest_name, os.O_RDONLY | os.O_NOFOLLOW,
-                  dir_fd=dest_dir_fd)
-    try:
-        disk_digest = sha256_of_fd(rfd)
+            # Set the exact mode only when the open did not
+            # already produce it (umask masking). Skipping a
+            # redundant fchmod matters: on tmpfs, fchmod refreshes
+            # atime to now, which would clobber a later explicit
+            # utime (round 2.11 P2 — observed, not assumed).
+            if statmod.S_IMODE(created_st.st_mode) != dest_mode:
+                os.fchmod(dfd, dest_mode)
+            first = True
+            while True:
+                chunk = os.read(src_fd, _CHUNK)
+                if not chunk:
+                    break
+                h.update(chunk)
+                _write_all(dfd, chunk)
+                if first and _mid_copy_hook is not None:
+                    first = False
+                    _mid_copy_hook()
+            os.fsync(dfd)
+            if _pre_verify_hook is not None:
+                _pre_verify_hook()
+            os.lseek(dfd, 0, os.SEEK_SET)
+            disk_digest = sha256_of_fd(dfd)
+            stream_digest = h.hexdigest()
+            if (stream_digest != expected_sha256
+                    or disk_digest != expected_sha256):
+                outcome = _safe_remove_created(
+                    dest_dir_fd, dest_name, created_dev, created_ino,
+                    _pre_cleanup_hook)
+                cleaned = True
+                raise ValueError(
+                    "copied bytes failed digest verification "
+                    f"(expected {expected_sha256}, stream "
+                    f"{stream_digest}, disk {disk_digest}); "
+                    f"destination cleanup: {outcome}")
+            if dest_times_ns is not None:
+                os.utime(dfd, ns=dest_times_ns)
+        except BaseException:
+            if not cleaned:
+                _safe_remove_created(dest_dir_fd, dest_name,
+                                     created_dev, created_ino,
+                                     _pre_cleanup_hook)
+            raise
+        return stream_digest, disk_digest, created_dev, created_ino
     finally:
-        os.close(rfd)
-    if stream_digest != expected_sha256 or disk_digest != expected_sha256:
-        try:
-            os.unlink(dest_name, dir_fd=dest_dir_fd)
-        except OSError:
-            pass
-        raise ValueError(
-            "copied bytes failed digest verification "
-            f"(expected {expected_sha256}, stream {stream_digest}, "
-            f"disk {disk_digest}); destination deleted")
-    return stream_digest, disk_digest
+        os.close(dfd)
 
 
 # --- renameat2(RENAME_NOREPLACE) (round 2.10) -------------------------------
@@ -737,6 +904,12 @@ class Antivirus:
         not block the unlink; the count observed during the
         identity check is recorded as "nlink_at_identity_check".
 
+        Metadata (round 2.11, Big Chat 2.10 review P2): the manifest
+        entry records the verified original's mode and timestamps
+        (mode, atime_ns, mtime_ns) so restore() can reapply them.
+        Ownership, ACLs and extended attributes are not recorded
+        and are not restored (see restore()).
+
         Residual, stated honestly: the identity-check-to-unlink
         pair is NOT atomic. A swap inside that pair can still
         delete the substituted entry, and the implementation cannot
@@ -796,6 +969,10 @@ class Antivirus:
                 entry = {"quarantined_name": dest_name,
                          "original_path": str(path),
                          "sha256": digest,
+                         "entry_id": uuid.uuid4().hex,
+                         "mode": statmod.S_IMODE(st.st_mode),
+                         "atime_ns": st.st_atime_ns,
+                         "mtime_ns": st.st_mtime_ns,
                          "quarantined_at": datetime.now(
                              timezone.utc).isoformat(),
                          "reasons": reasons,
@@ -818,6 +995,10 @@ class Antivirus:
                 entry = {"quarantined_name": dest_name,
                          "original_path": str(path),
                          "sha256": digest,
+                         "entry_id": uuid.uuid4().hex,
+                         "mode": statmod.S_IMODE(st.st_mode),
+                         "atime_ns": st.st_atime_ns,
+                         "mtime_ns": st.st_mtime_ns,
                          "quarantined_at": datetime.now(
                              timezone.utc).isoformat(),
                          "reasons": reasons,
@@ -835,6 +1016,10 @@ class Antivirus:
             entry = {"quarantined_name": dest_name,
                      "original_path": str(path),
                      "sha256": digest,
+                     "entry_id": uuid.uuid4().hex,
+                     "mode": statmod.S_IMODE(st.st_mode),
+                     "atime_ns": st.st_atime_ns,
+                     "mtime_ns": st.st_mtime_ns,
                      "quarantined_at": datetime.now(
                          timezone.utc).isoformat(),
                      "reasons": reasons,
@@ -852,7 +1037,9 @@ class Antivirus:
     def restore(self, quarantined_name,
                 _pre_move_hook=None, _pre_cleanup_hook=None,
                 _pre_cleanup_unlink_hook=None,
-                _pre_availability_hook=None):
+                _pre_availability_hook=None,
+                _pre_copy_verify_hook=None,
+                _pre_copy_cleanup_hook=None):
         """Move a quarantined file back to its original path — by
         descriptor, never by path alone (round 2.10, REV4 design).
 
@@ -877,13 +1064,41 @@ class Antivirus:
         the move; a mismatch routes to the integrity-failure
         recovery below instead of completing silently.
 
+        Round 2.11 (Big Chat 2.10 review, P1): the fallback copy
+        is verified through the HELD destination descriptor
+        (_copy_fd_verified never reopens by basename), and after
+        the copy returns, the destination must still name the
+        inode the helper created — a swap in the
+        verify-to-complete window fails closed (source stays
+        quarantined, manifest untouched, created inode cleaned
+        up without touching the substitute). The post-move
+        verification open uses O_NONBLOCK so a substituted FIFO
+        can never block it.
+
+        Metadata contract (round 2.11, Big Chat 2.10 review P2):
+        restore re-applies the mode and timestamps recorded in
+        the manifest entry at quarantine time (at minimum the
+        permission bits and mtime/atime). Ownership is NOT
+        restored — it needs privileges this process does not have,
+        so the restored file is owned by the restoring process's
+        user. ACLs and extended attributes are NOT preserved
+        (never recorded). A filesystem that rejects a supported
+        item is reported in the entry's "metadata_warning", not
+        hidden. Entries recorded before round 2.11 carry no mode
+        or timestamps; those restores warn the same way.
+
         Refusals raise ValueError (fail closed, nothing moved,
         manifest untouched), consistent with quarantine(). The
-        manifest is updated only after the move succeeds.
+        manifest is updated only after the move succeeds — and
+        only the SELECTED record is updated (round 2.11 P2: the
+        manifest update addresses the exact entry by identity,
+        never every entry sharing a reusable quarantined_name).
 
         The _*_hook parameters are TEST-ONLY seams for
-        deterministic race injection (round 2.10 test plan). They
-        default to None and are never passed on production paths.
+        deterministic race injection (round 2.10/2.11 test plans).
+        They default to None and are never passed on production
+        paths. _pre_copy_verify_hook / _pre_copy_cleanup_hook are
+        forwarded to _copy_fd_verified on the fallback path.
         """
         entries = self._manifest_read()
         match = next((e for e in entries
@@ -939,12 +1154,14 @@ class Antivirus:
                     moved = False
                 else:
                     raise
+            metadata_warning = None
             if moved:
                 dest_fd = None
                 try:
                     try:
                         dest_fd = os.open(dest_base,
-                                          os.O_RDONLY | os.O_NOFOLLOW,
+                                          os.O_RDONLY | os.O_NOFOLLOW
+                                          | os.O_NONBLOCK | _O_NOATIME,
                                           dir_fd=dest_parent_fd)
                         observed = sha256_of_fd(dest_fd)
                     except OSError as exc:
@@ -963,14 +1180,37 @@ class Antivirus:
                             qdir_fd, _pre_cleanup_hook,
                             _pre_cleanup_unlink_hook,
                             _pre_availability_hook)
+                    # Round 2.11 P2: reapply the recorded mode and
+                    # timestamps to the held destination descriptor.
+                    metadata_warning = _apply_restored_metadata(
+                        dest_fd, match)
                     method = "renameat2"
                 finally:
                     if dest_fd is not None:
                         os.close(dest_fd)
             else:
+                # Round 2.11 P2: the fallback copy is created with
+                # the recorded mode and timestamps (applied from
+                # the held descriptor inside the helper).
+                mode = match.get("mode")
+                atime_ns = match.get("atime_ns")
+                mtime_ns = match.get("mtime_ns")
+                dest_times = ((atime_ns, mtime_ns)
+                              if atime_ns is not None
+                              and mtime_ns is not None else None)
+                if mode is None or dest_times is None:
+                    metadata_warning = (
+                        "no recorded mode/timestamps; destination "
+                        "keeps the copy defaults")
                 try:
-                    _copy_fd_verified(src_fd, dest_parent_fd, dest_base,
-                                      expected)
+                    (_stream, _disk, created_dev, created_ino) = (
+                        _copy_fd_verified(
+                            src_fd, dest_parent_fd, dest_base, expected,
+                            _pre_verify_hook=_pre_copy_verify_hook,
+                            _pre_cleanup_hook=_pre_copy_cleanup_hook,
+                            dest_mode=(mode if mode is not None
+                                       else 0o600),
+                            dest_times_ns=dest_times))
                 except FileExistsError as exc:
                     raise ValueError(
                         f"restore refused for {quarantined_name!r}: "
@@ -981,14 +1221,39 @@ class Antivirus:
                         f"restore refused for {quarantined_name!r}: "
                         f"copied destination failed verification "
                         f"({exc}); source preserved") from exc
+                except OSError as exc:
+                    raise ValueError(
+                        f"restore refused for {quarantined_name!r}: "
+                        f"copy to destination failed ({exc}); source "
+                        f"preserved") from exc
+                # Round 2.11 P1: the destination must still name
+                # the inode the helper created and verified. A swap
+                # in the verify-to-complete window fails closed:
+                # the source stays quarantined, the manifest is
+                # untouched, and the created inode is cleaned up
+                # without touching the substitute.
+                matched, _nlink = _identity_matches(
+                    dest_parent_fd, dest_base, created_dev, created_ino)
+                if not matched:
+                    _safe_remove_created(dest_parent_fd, dest_base,
+                                         created_dev, created_ino)
+                    raise ValueError(
+                        f"restore refused for {quarantined_name!r}: "
+                        f"destination was replaced after the verified "
+                        f"copy; source preserved, destination left "
+                        f"untouched")
                 os.unlink(quarantined_name, dir_fd=qdir_fd)
                 method = "fd-copy"
-            for e in entries:
-                if e["quarantined_name"] == quarantined_name:
-                    e["status"] = "restored"
-                    e["restored_at"] = datetime.now(
-                        timezone.utc).isoformat()
-                    e["method"] = method
+            # Round 2.11 P2: update ONLY the selected record. The
+            # old loop rewrote every entry sharing this reusable
+            # quarantined_name, corrupting the history of an
+            # earlier restore of the same name.
+            match["status"] = "restored"
+            match["restored_at"] = datetime.now(
+                timezone.utc).isoformat()
+            match["method"] = method
+            if metadata_warning is not None:
+                match["metadata_warning"] = metadata_warning
             self.manifest_file.write_text(
                 "\n".join(json.dumps(e) for e in entries) + "\n")
             return {"restored_to": str(dest), "sha256": expected,
@@ -1116,19 +1381,19 @@ class Antivirus:
         else:
             dest_cleanup = ("skipped: destination could not be opened "
                             "for verification; entry left in place")
-        for e in entries:
-            if e["quarantined_name"] == quarantined_name:
-                e["status"] = "restore_integrity_failed"
-                e["restore_integrity_failed_at"] = datetime.now(
-                    timezone.utc).isoformat()
-                e["expected_sha256"] = expected
-                e["observed_sha256"] = observed_sha256
-                e["preserved_as"] = preserved_as
-                if preservation_reason is not None:
-                    e["preservation_failure"] = preservation_reason
-                e["original_available"] = original_available
-                e["original_sha256"] = original_sha256
-                e["dest_cleanup"] = dest_cleanup
+        # Round 2.11 P2: update ONLY the selected record (same
+        # reusable-name corruption as the restore success loop).
+        match["status"] = "restore_integrity_failed"
+        match["restore_integrity_failed_at"] = datetime.now(
+            timezone.utc).isoformat()
+        match["expected_sha256"] = expected
+        match["observed_sha256"] = observed_sha256
+        match["preserved_as"] = preserved_as
+        if preservation_reason is not None:
+            match["preservation_failure"] = preservation_reason
+        match["original_available"] = original_available
+        match["original_sha256"] = original_sha256
+        match["dest_cleanup"] = dest_cleanup
         self.manifest_file.write_text(
             "\n".join(json.dumps(e) for e in entries) + "\n")
         raise ValueError(
