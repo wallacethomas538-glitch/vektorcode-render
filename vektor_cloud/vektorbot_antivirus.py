@@ -282,70 +282,116 @@ def _write_all(fd, data):
         view = view[n:]
 
 
-def _safe_remove_created(dest_dir_fd, dest_name, exp_dev, exp_ino,
-                         _pre_cleanup_hook=None):
-    """Remove a file this code created, without ever unlinking a
-    substitute (round 2.11, Big Chat 2.10 review P1).
+_STAGED_NAME = "content"
 
-    Safe-cleanup contract: the basename is unlinked ONLY if it
-    still names the created inode (checked with
-    _identity_matches through the held directory descriptor).
-    If it does not, the created file was replaced or renamed
-    away: the directory is scanned for any remaining name of
-    the created (device, inode) pair and those names are
-    unlinked. A name resolving to a different inode — a
-    substitute, a symlink, a non-regular file — is never
-    touched.
 
-    Returns a short outcome string for the audit record:
-    "removed", "removed: N other name(s)", "already gone", or a
-    "failed: ..."/"scan failed: ..." note. The scan identifies
-    by (device, inode); inode reuse in the microsecond window
-    between a replacement and the scan could theoretically
-    misidentify a newly created file — accepted as a negligible
-    residual, documented here rather than hidden.
+def _make_private_stage(dest_dir_fd):
+    """Create a private staging directory inside the destination
+    parent (round 2.12, Big Chat 2.11 review P1).
 
-    The _pre_cleanup_hook is a TEST-ONLY seam: it runs before
-    the identity check so a test can swap the basename during
-    cleanup. A hook that raises is ignored — cleanup proceeds.
-    This function is written not to raise.
+    The directory is mode 0700 and owned by this process, so no
+    other user can create, rename, or substitute entries inside
+    it — an attacker with write access to the DESTINATION parent
+    cannot reach into staging. The name carries a random suffix
+    and mkdir retries on collision, so a planted directory or
+    symlink at the name cannot be hijacked (mkdir raises
+    FileExistsError on any existing entry, symlink included).
+    The directory is a subdirectory of the destination parent,
+    so it is always on the same filesystem as the destination —
+    placement from staging can never fail EXDEV.
+
+    Returns (stage_fd, stage_name): a held descriptor for the
+    staging directory (O_RDONLY | O_DIRECTORY | O_NOFOLLOW) and
+    its basename in the destination parent. The caller MUST
+    close stage_fd and remove the directory (see
+    _remove_staging) on every path. Raises OSError when the
+    directory cannot be created or opened.
     """
-    if _pre_cleanup_hook is not None:
+    for _attempt in range(10):
+        stage_name = f".vektor-stage-{uuid.uuid4().hex[:12]}"
         try:
-            _pre_cleanup_hook()
-        except Exception:
-            pass
-    matched, _nlink = _identity_matches(
-        dest_dir_fd, dest_name, exp_dev, exp_ino)
-    if matched:
-        try:
-            os.unlink(dest_name, dir_fd=dest_dir_fd)
-        except OSError as exc:
-            return f"failed: {exc}"
-        return "removed"
-    found = []
-    try:
-        with os.scandir(dest_dir_fd) as it:
-            for de in it:
-                try:
-                    st = de.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if ((st.st_dev, st.st_ino) == (exp_dev, exp_ino)
-                        and statmod.S_ISREG(st.st_mode)):
-                    found.append(de.name)
-    except OSError as exc:
-        return f"scan failed: {exc}"
-    removed = 0
-    for name in found:
-        try:
-            os.unlink(name, dir_fd=dest_dir_fd)
-            removed += 1
-        except OSError:
+            os.mkdir(stage_name, 0o700, dir_fd=dest_dir_fd)
+        except FileExistsError:
             continue
-    if removed:
-        return f"removed: {removed} other name(s)"
-    return "already gone"
+        try:
+            stage_fd = os.open(
+                stage_name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=dest_dir_fd)
+        except OSError:
+            try:
+                os.rmdir(stage_name, dir_fd=dest_dir_fd)
+            except OSError:
+                pass
+            raise
+        return stage_fd, stage_name
+    raise OSError("could not create a private staging directory")
+
+
+def _remove_staging(stage_fd, stage_name, dest_dir_fd, unlink_content):
+    """Remove the staged file (only when unlink_content is true —
+    after a renameat2 placement there is no staged file left) and
+    the staging directory. The staged file is unlinked through
+    the HELD staging descriptor, never by a path through the
+    destination parent, so no substitute can be touched: the
+    staging directory is private (0700, this process only) and
+    its descriptor pins the directory inode even if an attacker
+    renames the directory itself.
+
+    Returns None when everything was removed, else a warning
+    string describing what remains. This function never raises:
+    a removal failure is REPORTED (round 2.12, Big Chat 2.11
+    review P2), never silently treated as a successful cleanup.
+    The caller closes stage_fd after this returns.
+    """
+    problems = []
+    if unlink_content:
+        try:
+            os.unlink(_STAGED_NAME, dir_fd=stage_fd)
+        except OSError as exc:
+            problems.append(f"staged file not removed ({exc})")
+    try:
+        os.rmdir(stage_name, dir_fd=dest_dir_fd)
+    except OSError as exc:
+        problems.append(f"staging dir not removed ({exc})")
+    return "; ".join(problems) if problems else None
+
+
+def _place_staged(stage_fd, dest_dir_fd, dest_name):
+    """Atomically place the verified staged file at its
+    destination name (round 2.12, Big Chat 2.11 review P1).
+
+    Primary mechanism: renameat2(RENAME_NOREPLACE) from the
+    staging directory to the destination — atomic, refuses an
+    existing destination, and the inode keeps exactly one link
+    throughout. When renameat2 is genuinely unavailable on the
+    platform (non-Linux, unknown architecture, ENOSYS), the
+    fallback is os.link() from staging to the destination, which
+    is likewise atomic and refuses an existing destination
+    (EEXIST); the staging name is then unlinked by the caller.
+    The link fallback leaves the inode with two links only
+    between the link and the staging unlink, both inside
+    _copy_fd_verified before it returns — no surviving alias
+    (unlike the round 2.10 v1 linkat quarantine, where the
+    ORIGINAL file stayed linked to the quarantined copy and a
+    surviving reference could mutate the quarantined bytes).
+    Any concurrent observer that happened to see nlink == 2 in
+    that window refuses the file under the round 2.2 rule, which
+    fails closed.
+
+    Returns "renameat2" or "link". Raises FileExistsError when
+    the destination already exists (atomic refusal — nothing
+    placed, nothing deleted). Raises OSError for any other
+    placement failure.
+    """
+    try:
+        _renameat2_noreplace(stage_fd, _STAGED_NAME,
+                             dest_dir_fd, dest_name)
+        return "renameat2"
+    except Renameat2UnavailableError:
+        os.link(_STAGED_NAME, dest_name, src_dir_fd=stage_fd,
+                dst_dir_fd=dest_dir_fd, follow_symlinks=False)
+        return "link"
 
 
 def _apply_restored_metadata(dest_fd, match):
@@ -391,26 +437,43 @@ def _apply_restored_metadata(dest_fd, match):
 
 def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
                       _mid_copy_hook=None, _pre_verify_hook=None,
-                      _pre_cleanup_hook=None, dest_mode=0o600,
-                      dest_times_ns=None):
+                      _pre_place_hook=None, _post_place_hook=None,
+                      dest_mode=0o600, dest_times_ns=None):
     """Copy bytes from an open source descriptor into a new,
-    exclusively created file (round 2.10, rewritten round 2.11).
+    exclusively created file (round 2.10, rewritten round 2.11,
+    rewritten round 2.12).
 
-    Round 2.11 (Big Chat 2.10 review, P1): verification is BOUND
-    to the inode actually created. The destination descriptor is
-    held open through the whole operation — it is never closed
-    and reopened by basename. After fsync the descriptor is
-    rewound and hashed FROM THE DESCRIPTOR ITSELF, so a path swap
-    during the operation cannot substitute other bytes into the
-    verification, and a substituted FIFO can never block the
-    verification (there is no reopen at all). The destination is
-    created with O_RDWR | O_CREAT | O_EXCL (read-write so the
-    held descriptor can be hashed) via the held destination
-    directory descriptor; fsync runs before verification. The
-    open also carries O_NOATIME where the platform has it, so
-    the disk-hash read does not generate a relatime update that
-    could land after a later explicit utime and drift the
-    restored atime.
+    Round 2.12 (Big Chat 2.11 review, P1): the copy is STAGED
+    in a private directory and PLACED atomically — it is never
+    created directly in the destination directory. POSIX has no
+    unlink-by-inode, so ANY check-then-unlink-by-name in a
+    directory another writer can modify is racy, and the round
+    2.11 _safe_remove_created() could not keep its "never unlink
+    a substitute" guarantee: _identity_matches() opened, checked
+    and closed the descriptor, and the unlink ran afterwards by
+    basename. That function is deleted; this one never unlinks
+    from the destination directory at all.
+
+    The flow: _make_private_stage() creates a 0700 staging
+    directory inside the destination parent (same filesystem,
+    so placement never fails EXDEV) and the copy is created
+    inside it (O_RDWR | O_CREAT | O_EXCL | O_NOATIME). The
+    destination descriptor is held open through the whole
+    operation — it is never closed and reopened by basename.
+    After fsync the descriptor is rewound and hashed FROM THE
+    DESCRIPTOR ITSELF, so a path swap during the operation
+    cannot substitute other bytes into the verification, and a
+    substituted FIFO can never block the verification (there is
+    no reopen at all). On success the staged file is placed
+    with _place_staged() — renameat2(RENAME_NOREPLACE), or
+    os.link() where renameat2 is unavailable — which atomically
+    refuses an existing destination. A substitute planted at the
+    destination name at ANY point before placement causes an
+    atomic EEXIST refusal; the staged file is then removed
+    inside the private staging directory, where no substitute
+    can exist. After placement the destination basename names
+    the created inode BY CONSTRUCTION (the placement itself is
+    the atomic step); no basename unlink ever happens.
 
     Metadata (round 2.11 P2): the file is created with dest_mode
     (fchmod, so the mode is exact regardless of umask) and, when
@@ -418,88 +481,167 @@ def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
     descriptor after verification. Defaults are mode 0600 and no
     timestamp change (quarantine copies are content-only).
 
-    Returns (stream_digest, disk_digest, created_dev, created_ino):
-    the SHA-256 of the bytes written, the SHA-256 of the
-    destination re-read from disk through the held descriptor,
-    and the (device, inode) of the file actually created. Both
-    digests must equal expected_sha256; the caller checks that
-    (or this function raises).
+    Returns (stream_digest, disk_digest, created_dev, created_ino,
+    placement_warning): the SHA-256 of the bytes written, the
+    SHA-256 of the destination re-read from disk through the held
+    descriptor, the (device, inode) of the file actually created,
+    and a placement warning string (None when staging was fully
+    removed). Both digests must equal expected_sha256; the caller
+    checks that (or this function raises).
 
     Raises FileExistsError when dest_name already exists (atomic
-    refusal — nothing created, nothing deleted). Raises ValueError
-    on a digest mismatch (the created file is removed first, by
-    the safe-cleanup contract below, and the cleanup outcome is
-    in the message). Raises OSError on any other I/O failure (the
-    created file is removed first, same contract).
-
-    Safe-cleanup contract (round 2.11 P1): on ANY failure the
-    created file is removed by _safe_remove_created() — the
-    basename is unlinked only if it still names the created
-    inode; otherwise the directory is scanned for remaining
-    names of that inode. A substitute is never unlinked and no
-    created artifact is left unaccounted.
+    refusal — nothing created at the destination, nothing
+    deleted). Raises ValueError on a digest mismatch (the staged
+    file is removed first, inside private staging, and the
+    cleanup outcome is in the message). Raises OSError on any
+    other I/O failure (the staged file is removed first, same
+    contract, and the cleanup outcome is ATTACHED to the raised
+    error — round 2.12, Big Chat 2.11 review P2: a failed
+    cleanup is never silently discarded).
 
     The _*_hook parameters are TEST-ONLY seams for deterministic
-    race injection (round 2.10/2.11 test plans). They default to
-    None and are never passed on production paths.
+    race injection (round 2.10/2.11/2.12 test plans). They
+    default to None and are never passed on production paths.
     _pre_verify_hook runs after fsync, before the disk hash.
-    _pre_cleanup_hook runs at the start of safe cleanup.
+    _pre_place_hook runs after verification and timestamps,
+    before placement. _post_place_hook runs after placement,
+    before staging removal, and receives the staging directory
+    descriptor.
     """
-    os.lseek(src_fd, 0, os.SEEK_SET)
-    h = hashlib.sha256()
-    dfd = os.open(dest_name,
-                  os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOATIME,
-                  dest_mode, dir_fd=dest_dir_fd)
+    stage_fd, stage_name = _make_private_stage(dest_dir_fd)
+    staged = False
+    placed_by = None
     try:
-        created_st = os.fstat(dfd)
-        created_dev, created_ino = created_st.st_dev, created_st.st_ino
-        cleaned = False
+        os.lseek(src_fd, 0, os.SEEK_SET)
+        h = hashlib.sha256()
+        dfd = os.open(_STAGED_NAME,
+                      os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOATIME,
+                      dest_mode, dir_fd=stage_fd)
+        staged = True
         try:
-            # Set the exact mode only when the open did not
-            # already produce it (umask masking). Skipping a
-            # redundant fchmod matters: on tmpfs, fchmod refreshes
-            # atime to now, which would clobber a later explicit
-            # utime (round 2.11 P2 — observed, not assumed).
-            if statmod.S_IMODE(created_st.st_mode) != dest_mode:
-                os.fchmod(dfd, dest_mode)
-            first = True
-            while True:
-                chunk = os.read(src_fd, _CHUNK)
-                if not chunk:
-                    break
-                h.update(chunk)
-                _write_all(dfd, chunk)
-                if first and _mid_copy_hook is not None:
-                    first = False
-                    _mid_copy_hook()
-            os.fsync(dfd)
-            if _pre_verify_hook is not None:
-                _pre_verify_hook()
-            os.lseek(dfd, 0, os.SEEK_SET)
-            disk_digest = sha256_of_fd(dfd)
-            stream_digest = h.hexdigest()
-            if (stream_digest != expected_sha256
-                    or disk_digest != expected_sha256):
-                outcome = _safe_remove_created(
-                    dest_dir_fd, dest_name, created_dev, created_ino,
-                    _pre_cleanup_hook)
-                cleaned = True
-                raise ValueError(
-                    "copied bytes failed digest verification "
-                    f"(expected {expected_sha256}, stream "
-                    f"{stream_digest}, disk {disk_digest}); "
-                    f"destination cleanup: {outcome}")
-            if dest_times_ns is not None:
-                os.utime(dfd, ns=dest_times_ns)
-        except BaseException:
-            if not cleaned:
-                _safe_remove_created(dest_dir_fd, dest_name,
-                                     created_dev, created_ino,
-                                     _pre_cleanup_hook)
-            raise
-        return stream_digest, disk_digest, created_dev, created_ino
+            created_st = os.fstat(dfd)
+            created_dev, created_ino = created_st.st_dev, created_st.st_ino
+            cleaned = False
+            try:
+                # Set the exact mode only when the open did not
+                # already produce it (umask masking). Skipping a
+                # redundant fchmod matters: on tmpfs, fchmod refreshes
+                # atime to now, which would clobber a later explicit
+                # utime (round 2.11 P2 — observed, not assumed).
+                if statmod.S_IMODE(created_st.st_mode) != dest_mode:
+                    os.fchmod(dfd, dest_mode)
+                first = True
+                while True:
+                    chunk = os.read(src_fd, _CHUNK)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    _write_all(dfd, chunk)
+                    if first and _mid_copy_hook is not None:
+                        first = False
+                        _mid_copy_hook()
+                os.fsync(dfd)
+                if _pre_verify_hook is not None:
+                    _pre_verify_hook()
+                os.lseek(dfd, 0, os.SEEK_SET)
+                disk_digest = sha256_of_fd(dfd)
+                stream_digest = h.hexdigest()
+                if (stream_digest != expected_sha256
+                        or disk_digest != expected_sha256):
+                    outcome = _remove_staging(
+                        stage_fd, stage_name, dest_dir_fd, True)
+                    cleaned = True
+                    staged = False
+                    raise ValueError(
+                        "copied bytes failed digest verification "
+                        f"(expected {expected_sha256}, stream "
+                        f"{stream_digest}, disk {disk_digest}); "
+                        f"destination cleanup: "
+                        f"{outcome or 'removed'}")
+                if dest_times_ns is not None:
+                    os.utime(dfd, ns=dest_times_ns)
+            except BaseException:
+                if not cleaned:
+                    outcome = _remove_staging(
+                        stage_fd, stage_name, dest_dir_fd, True)
+                    staged = False
+                    cleaned = True
+                    if outcome is not None:
+                        # Round 2.12 P2: a failed cleanup is
+                        # OBSERVABLE. Attach it to the in-flight
+                        # exception (note + attribute) and, when
+                        # the original failure is an OSError, raise
+                        # a combined error so the outcome also
+                        # appears in any message that formats the
+                        # exception. Never report an attempted
+                        # cleanup as a successful one.
+                        _attach_cleanup_outcome(outcome)
+                        orig = sys.exc_info()[1]
+                        if isinstance(orig, OSError):
+                            combined = OSError(
+                                f"copy failed ({orig}); destination "
+                                f"cleanup: {outcome}")
+                            combined.errno = orig.errno
+                            raise combined from orig
+                raise
+            if _pre_place_hook is not None:
+                _pre_place_hook()
+            placed_by = _place_staged(stage_fd, dest_dir_fd, dest_name)
+            if _post_place_hook is not None:
+                _post_place_hook(stage_fd)
+            placement_warning = _remove_staging(
+                stage_fd, stage_name, dest_dir_fd,
+                placed_by == "link")
+            staged = False
+            return (stream_digest, disk_digest, created_dev,
+                    created_ino, placement_warning)
+        finally:
+            os.close(dfd)
     finally:
-        os.close(dfd)
+        if staged:
+            # A path that raised before the inner cleanup ran
+            # (e.g. placement refused the destination, or a hook
+            # raised): remove what remains, report nothing
+            # further — the original exception already propagates.
+            _remove_staging(stage_fd, stage_name, dest_dir_fd, True)
+        else:
+            # The staged file was placed or already cleaned up,
+            # but the staging directory itself can still exist on
+            # the early-failure path (the staged open failed
+            # before the inner cleanup ran). Remove it; ignore
+            # the outcome — the original exception propagates.
+            try:
+                os.rmdir(stage_name, dir_fd=dest_dir_fd)
+            except OSError:
+                pass
+        os.close(stage_fd)
+
+
+def _attach_cleanup_outcome(outcome):
+    """Attach a staging-cleanup outcome to the exception currently
+    being handled (round 2.12, Big Chat 2.11 review P2). The
+    generic failure path in _copy_fd_verified used to call the
+    cleanup and discard its result, so a caller could not tell a
+    successful cleanup from a failed one. When cleanup fully
+    succeeded (outcome None) nothing is attached. When it did
+    not, the outcome is attached to the in-flight exception as a
+    note AND as a .cleanup_outcome attribute, so both a human
+    reading the traceback and a caller inspecting the exception
+    can see it. Called only from an except block; does nothing
+    when there is no active exception."""
+    if outcome is None:
+        return
+    exc = sys.exc_info()[1]
+    if exc is None:
+        return
+    try:
+        exc.add_note(f"destination cleanup: {outcome}")
+    except AttributeError:
+        pass
+    try:
+        exc.cleanup_outcome = outcome
+    except (AttributeError, TypeError):
+        pass
 
 
 # --- renameat2(RENAME_NOREPLACE) (round 2.10) -------------------------------
@@ -863,7 +1005,8 @@ class Antivirus:
 
     def quarantine(self, path, reasons, expected_sha256=None,
                    _pre_copy_hook=None, _pre_identity_hook=None,
-                   _pre_unlink_hook=None, _mid_copy_hook=None):
+                   _pre_unlink_hook=None, _mid_copy_hook=None,
+                   _post_copy_place_hook=None):
         """Quarantine a flagged file by INDEPENDENT COPY. NOTHING is
         ever deleted, and no hard link is ever created.
 
@@ -872,11 +1015,18 @@ class Antivirus:
         verify-to-rename race (round 2.9 residual). The verified
         descriptor is held open for the whole operation and the
         quarantine entry is copied FROM that descriptor — never
-        moved by path, never linked by inode. A hard link would
-        share the inode, so a surviving link or an already-open
-        writable descriptor could modify the "quarantined" bytes
-        after verification; the copy is a fresh inode no other
-        reference can reach. The copy is digest-verified (stream
+        moved by path. The copy is a fresh inode no other
+        reference can reach: it is staged in a private directory
+        and placed atomically (round 2.12, see
+        _copy_fd_verified), never created directly in the
+        destination directory. A surviving hard link would share
+        the inode, so a surviving link or an already-open writable
+        descriptor could modify the "quarantined" bytes after
+        verification — that is why placement is renameat2 on
+        Linux (no link at all) and why the link fallback, used
+        only where renameat2 is unavailable, removes the staging
+        name before _copy_fd_verified returns, leaving exactly
+        one link and no surviving alias. The copy is digest-verified (stream
         digest of the bytes written, plus a re-read from disk, both
         against the verified digest) BEFORE the original path is
         unlinked, and a failed verification deletes the copy and
@@ -946,13 +1096,17 @@ class Antivirus:
                               os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             qname = f"{digest[:16]}_{path.name}"
             counter = 0
+            placement_warning = None
             try:
                 while True:
                     name = (qname if counter == 0
                             else f"{digest[:16]}_{counter}_{path.name}")
                     try:
-                        _copy_fd_verified(fd, qdir_fd, name, digest,
-                                          _mid_copy_hook)
+                        (_s, _d, _dev, _ino, placement_warning) = (
+                            _copy_fd_verified(fd, qdir_fd, name, digest,
+                                              _mid_copy_hook,
+                                              _post_place_hook=(
+                                                  _post_copy_place_hook)))
                         dest_name = name
                         break
                     except FileExistsError:
@@ -982,6 +1136,8 @@ class Antivirus:
                          "reason": ("original path no longer names the "
                                     "verified object; verified copy "
                                     "retained, original left untouched")}
+                if placement_warning is not None:
+                    entry["placement_warning"] = placement_warning
                 self._manifest_append(entry)
                 raise QuarantinePartialError(
                     f"quarantine partial for {path}: original path no "
@@ -1008,6 +1164,8 @@ class Antivirus:
                          "reason": ("unlink failed "
                                     f"({exc}); verified copy retained, "
                                     "original left untouched")}
+                if placement_warning is not None:
+                    entry["placement_warning"] = placement_warning
                 self._manifest_append(entry)
                 raise QuarantinePartialError(
                     f"quarantine partial for {path}: unlink failed "
@@ -1026,6 +1184,8 @@ class Antivirus:
                      "status": "quarantined",
                      "method": "fd-copy",
                      "nlink_at_identity_check": nlink}
+            if placement_warning is not None:
+                entry["placement_warning"] = placement_warning
             self._manifest_append(entry)
             return entry
         finally:
@@ -1039,7 +1199,8 @@ class Antivirus:
                 _pre_cleanup_unlink_hook=None,
                 _pre_availability_hook=None,
                 _pre_copy_verify_hook=None,
-                _pre_copy_cleanup_hook=None):
+                _post_copy_hook=None,
+                _post_copy_place_hook=None):
         """Move a quarantined file back to its original path — by
         descriptor, never by path alone (round 2.10, REV4 design).
 
@@ -1070,10 +1231,22 @@ class Antivirus:
         the copy returns, the destination must still name the
         inode the helper created — a swap in the
         verify-to-complete window fails closed (source stays
-        quarantined, manifest untouched, created inode cleaned
-        up without touching the substitute). The post-move
+        quarantined, manifest untouched). The post-move
         verification open uses O_NONBLOCK so a substituted FIFO
         can never block it.
+
+        Round 2.12 (Big Chat 2.11 review, P1): the fallback copy
+        is staged in a private directory and placed atomically
+        (see _copy_fd_verified) — it is never created directly
+        in the destination directory, so there is no basename
+        cleanup to race. A swap after placement fails closed
+        WITHOUT unlinking anything: the created inode is
+        reported as unaccounted, never chased by a directory
+        scan and never deleted by name, and the substitute is
+        left untouched. The round 2.11 _safe_remove_created()
+        is deleted — POSIX has no unlink-by-inode, so its
+        "never unlink a substitute" guarantee was stronger than
+        the syscalls allow.
 
         Metadata contract (round 2.11, Big Chat 2.10 review P2):
         restore re-applies the mode and timestamps recorded in
@@ -1095,10 +1268,12 @@ class Antivirus:
         never every entry sharing a reusable quarantined_name).
 
         The _*_hook parameters are TEST-ONLY seams for
-        deterministic race injection (round 2.10/2.11 test plans).
-        They default to None and are never passed on production
-        paths. _pre_copy_verify_hook / _pre_copy_cleanup_hook are
-        forwarded to _copy_fd_verified on the fallback path.
+        deterministic race injection (round 2.10/2.11/2.12 test
+        plans). They default to None and are never passed on
+        production paths. _pre_copy_verify_hook is forwarded to
+        _copy_fd_verified on the fallback path; _post_copy_hook
+        runs after the fallback copy returns, before the
+        post-placement identity check.
         """
         entries = self._manifest_read()
         match = next((e for e in entries
@@ -1155,6 +1330,7 @@ class Antivirus:
                 else:
                     raise
             metadata_warning = None
+            placement_warning = None
             if moved:
                 dest_fd = None
                 try:
@@ -1203,11 +1379,12 @@ class Antivirus:
                         "no recorded mode/timestamps; destination "
                         "keeps the copy defaults")
                 try:
-                    (_stream, _disk, created_dev, created_ino) = (
+                    (_stream, _disk, created_dev, created_ino,
+                     placement_warning) = (
                         _copy_fd_verified(
                             src_fd, dest_parent_fd, dest_base, expected,
                             _pre_verify_hook=_pre_copy_verify_hook,
-                            _pre_cleanup_hook=_pre_copy_cleanup_hook,
+                            _post_place_hook=_post_copy_place_hook,
                             dest_mode=(mode if mode is not None
                                        else 0o600),
                             dest_times_ns=dest_times))
@@ -1226,22 +1403,31 @@ class Antivirus:
                         f"restore refused for {quarantined_name!r}: "
                         f"copy to destination failed ({exc}); source "
                         f"preserved") from exc
-                # Round 2.11 P1: the destination must still name
-                # the inode the helper created and verified. A swap
-                # in the verify-to-complete window fails closed:
-                # the source stays quarantined, the manifest is
-                # untouched, and the created inode is cleaned up
-                # without touching the substitute.
+                if _post_copy_hook is not None:
+                    _post_copy_hook()
+                # Round 2.12 (Big Chat 2.11 review, P1): the
+                # destination must still name the inode the helper
+                # placed — placement itself was atomic, so a
+                # mismatch means a swap in the
+                # verify-to-complete window. It fails closed:
+                # the source stays quarantined and the manifest
+                # is untouched. NOTHING is unlinked here: the
+                # round 2.11 cleanup scanned for the created
+                # inode and unlinked it by name, which is the
+                # same check-to-unlink race Big Chat rejected.
+                # The created inode may have been renamed away
+                # by the attacker; it is reported as
+                # unaccounted, never chased and never deleted
+                # by name. The substitute is left untouched.
                 matched, _nlink = _identity_matches(
                     dest_parent_fd, dest_base, created_dev, created_ino)
                 if not matched:
-                    _safe_remove_created(dest_parent_fd, dest_base,
-                                         created_dev, created_ino)
                     raise ValueError(
                         f"restore refused for {quarantined_name!r}: "
                         f"destination was replaced after the verified "
                         f"copy; source preserved, destination left "
-                        f"untouched")
+                        f"untouched, created inode not removed "
+                        f"(no substitute is ever unlinked)")
                 os.unlink(quarantined_name, dir_fd=qdir_fd)
                 method = "fd-copy"
             # Round 2.11 P2: update ONLY the selected record. The
@@ -1254,10 +1440,15 @@ class Antivirus:
             match["method"] = method
             if metadata_warning is not None:
                 match["metadata_warning"] = metadata_warning
+            if placement_warning is not None:
+                match["placement_warning"] = placement_warning
             self.manifest_file.write_text(
                 "\n".join(json.dumps(e) for e in entries) + "\n")
-            return {"restored_to": str(dest), "sha256": expected,
-                    "method": method}
+            result = {"restored_to": str(dest), "sha256": expected,
+                      "method": method}
+            if placement_warning is not None:
+                result["placement_warning"] = placement_warning
+            return result
         finally:
             if src_fd is not None:
                 os.close(src_fd)
@@ -1333,6 +1524,7 @@ class Antivirus:
         expected = match["sha256"]
         preserved_as = None
         preservation_reason = None
+        placement_warning = None
         if dest_fd is not None and observed_sha256 is not None:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             counter = 0
@@ -1343,8 +1535,9 @@ class Antivirus:
                     f"integrity-failed_{quarantined_name}_{stamp}_"
                     f"{counter}")
                 try:
-                    _copy_fd_verified(dest_fd, qdir_fd, holding,
-                                      observed_sha256)
+                    (_s, _d, _dev, _ino, placement_warning) = (
+                        _copy_fd_verified(dest_fd, qdir_fd, holding,
+                                          observed_sha256))
                     preserved_as = holding
                     break
                 except FileExistsError:
@@ -1394,6 +1587,8 @@ class Antivirus:
         match["original_available"] = original_available
         match["original_sha256"] = original_sha256
         match["dest_cleanup"] = dest_cleanup
+        if placement_warning is not None:
+            match["placement_warning"] = placement_warning
         self.manifest_file.write_text(
             "\n".join(json.dumps(e) for e in entries) + "\n")
         raise ValueError(

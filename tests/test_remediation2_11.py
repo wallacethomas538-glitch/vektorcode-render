@@ -1,12 +1,12 @@
-"""Round 2.11 remediation tests (2026-12-08).
+"""Round 2.11 remediation tests (2026-12-08), updated for the
+round 2.12 redesign of the copy helper.
 
 Covers Big Chat's Round 2.10 independent-review findings:
 
   P1 — _copy_fd_verified bound its verification to a basename
-       reopen, not to the inode it created. Rewritten: the
-       destination descriptor is held open through verification
-       (rewound and hashed from the descriptor), and failure
-       cleanup is identity-checked (_safe_remove_created).
+       reopen, not to the inode it created. Rewritten in 2.11:
+       the destination descriptor is held open through
+       verification (rewound and hashed from the descriptor).
   P2 — manifest updates rewrote every entry sharing a reusable
        quarantined_name. Fixed: every entry carries a stable
        entry_id and only the selected record is updated.
@@ -14,6 +14,20 @@ Covers Big Chat's Round 2.10 independent-review findings:
        Fixed: the manifest records mode/atime/mtime at quarantine
        time and restore reapplies them; ownership, ACLs and xattrs
        are explicitly not restored (documented in restore()).
+
+Round 2.12 (Big Chat 2.11 review P1) deleted the round 2.11
+_safe_remove_created() — POSIX has no unlink-by-inode, so its
+"never unlink a substitute" guarantee was stronger than the
+syscalls allow — and rebuilt the helper as stage-verify-place:
+the copy is staged in a private 0700 directory inside the
+destination parent and placed atomically (renameat2, or os.link
+where renameat2 is unavailable). The T17 tests below were
+rewritten for that design: there is no basename cleanup to
+race, so they assert atomic EEXIST refusal of a planted
+destination, private removal of the staged file, and no
+staging directory left behind. The T17d outcome assertion
+moved to the round 2.12 test file (T22f), where a cleanup
+failure is forced and must appear in the raised error.
 
 Labeling (same convention as test_remediation2_10.py):
   ACTUAL    — exercises the real primitive (real syscalls, real
@@ -23,12 +37,12 @@ Labeling (same convention as test_remediation2_10.py):
 T16 is the full-suite regression: the whole suite runs after
 this file, and this file's tests must pass inside it.
 
-The race seams (_pre_verify_hook, _pre_cleanup_hook,
-_pre_copy_verify_hook, _pre_copy_cleanup_hook) default to None
-and are never passed on production paths. No production code
-calls .restore() (see the Round 2.10 dashboard check), so there
-is no production restore path to spy on; the quarantine seam
-contract is covered by test_remediation2_10.py.
+The race seams (_pre_verify_hook, _pre_place_hook,
+_post_place_hook, _pre_copy_verify_hook, _post_copy_hook)
+default to None and are never passed on production paths. No
+production code calls .restore() (see the Round 2.10 dashboard
+check), so there is no production restore path to spy on; the
+quarantine seam contract is covered by test_remediation2_10.py.
 """
 import errno
 import hashlib
@@ -84,6 +98,24 @@ def _quarantine_and_swap(tmp_path, avbase):
     sub_digest = hashlib.sha256(substitute.read_bytes()).hexdigest()
     return av, bad, finding, entry, substitute, sub_digest
 
+def _exdev_for_move_only(entry_name):
+    """A _renameat2_noreplace stand-in that fails ONLY the restore
+    move with EXDEV (cross-filesystem quarantine -> destination).
+    Placement inside the destination parent is same-filesystem
+    and must use the real syscall: the round 2.12 helper places
+    from private staging via renameat2, so a blanket EXDEV patch
+    would break placement instead of simulating the move."""
+    from vektor_cloud import vektorbot_antivirus as _avmod
+    real = _avmod._renameat2_noreplace
+
+    def selective(src_dir_fd, src_name, dst_dir_fd, dst_name):
+        if src_name == entry_name:
+            raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+        return real(src_dir_fd, src_name, dst_dir_fd, dst_name)
+
+    return selective
+
+
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
@@ -100,10 +132,12 @@ def avbase(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_copy_helper_substitution_before_verification(tmp_path):
-    """T17a (ACTUAL). If the destination basename is replaced after
-    fsync but before verification, the helper still verifies the
-    bytes it actually created (held descriptor) and never trusts
-    or unlinks the substitute."""
+    """T17a (ACTUAL, rewritten round 2.12). If a substitute is
+    planted at the destination name before verification,
+    placement atomically refuses it (EEXIST): the substitute is
+    never overwritten, never hashed as the created file, and the
+    staged copy is removed inside private staging — no staging
+    directory is left behind."""
     _src, src_fd, dest_dir, dir_fd, digest = _copy_setup(tmp_path)
     substitute = tmp_path / "substitute.bin"
     sub_bytes = b"SUBSTITUTE-BYTES-0123456789" * 4
@@ -112,27 +146,23 @@ def test_copy_helper_substitution_before_verification(tmp_path):
         def swap():
             os.replace(substitute, dest_dir / "out.bin")
 
-        stream, disk, dev, ino = _copy_fd_verified(
-            src_fd, dir_fd, "out.bin", digest, _pre_verify_hook=swap)
-        assert stream == digest
-        assert disk == digest
-        # The substitute was never hashed and never unlinked.
+        with pytest.raises(FileExistsError):
+            _copy_fd_verified(
+                src_fd, dir_fd, "out.bin", digest, _pre_verify_hook=swap)
+        # The substitute was never hashed, never unlinked, never
+        # overwritten — and no staging directory remains.
         assert (dest_dir / "out.bin").read_bytes() == sub_bytes
-        # The returned identity is the created inode, NOT the name
-        # — proving verification was bound to the created file.
-        now = os.stat(dest_dir / "out.bin")
-        assert (now.st_dev, now.st_ino) != (dev, ino)
+        assert [p.name for p in dest_dir.iterdir()] == ["out.bin"]
     finally:
         os.close(src_fd)
         os.close(dir_fd)
 
 
 def test_copy_helper_fifo_substitution_before_verification(tmp_path):
-    """T17b (ACTUAL). A FIFO substituted for the destination before
-    verification must not block the helper: the old code reopened
-    the basename without O_NONBLOCK and would hang on this open
-    forever. The held descriptor is hashed and the FIFO is left
-    untouched."""
+    """T17b (ACTUAL, rewritten round 2.12). A FIFO substituted for
+    the destination before verification must not block the helper
+    and must never be followed: placement refuses the occupied
+    name atomically and the FIFO is left untouched."""
     _src, src_fd, dest_dir, dir_fd, digest = _copy_setup(tmp_path)
     fifo = tmp_path / "fifo"
     try:
@@ -140,38 +170,35 @@ def test_copy_helper_fifo_substitution_before_verification(tmp_path):
             os.mkfifo(fifo)
             os.replace(fifo, dest_dir / "out.bin")
 
-        stream, disk, _dev, _ino = _copy_fd_verified(
-            src_fd, dir_fd, "out.bin", digest, _pre_verify_hook=swap)
-        assert stream == digest
-        assert disk == digest
+        with pytest.raises(FileExistsError):
+            _copy_fd_verified(
+                src_fd, dir_fd, "out.bin", digest, _pre_verify_hook=swap)
         assert stat.S_ISFIFO(os.stat(dest_dir / "out.bin").st_mode)
+        assert [p.name for p in dest_dir.iterdir()] == ["out.bin"]
     finally:
         os.close(src_fd)
         os.close(dir_fd)
 
 
-def test_copy_helper_cleanup_removes_renamed_created_file(tmp_path):
-    """T17c (ACTUAL). On a digest mismatch, if the basename is
-    swapped for a substitute DURING cleanup, the substitute is
-    never unlinked and the created inode is found under its new
-    name and removed."""
+def test_copy_helper_cleanup_removes_staged_file(tmp_path):
+    """T17c (ACTUAL, rewritten round 2.12). On a digest mismatch,
+    the staged file is removed inside private staging: a
+    substitute planted at the destination name is never unlinked
+    and no staging directory or staged artifact is left behind."""
     _src, src_fd, dest_dir, dir_fd, digest = _copy_setup(tmp_path)
     substitute = tmp_path / "substitute.bin"
     sub_bytes = b"SUBSTITUTE-BYTES-0123456789" * 4
     substitute.write_bytes(sub_bytes)
     try:
-        def swap_during_cleanup():
-            os.rename(dest_dir / "out.bin", dest_dir / "moved-away.bin")
+        def swap():
             (dest_dir / "out.bin").write_bytes(sub_bytes)
 
         with pytest.raises(ValueError,
                            match="failed digest verification"):
             _copy_fd_verified(src_fd, dir_fd, "out.bin", "0" * 64,
-                              _pre_cleanup_hook=swap_during_cleanup)
-        # Substitute intact; created file found under its new name
-        # and removed by the directory scan.
+                              _pre_verify_hook=swap)
+        # Substitute intact; no staging directory remains.
         assert (dest_dir / "out.bin").read_bytes() == sub_bytes
-        assert not (dest_dir / "moved-away.bin").exists()
         assert [p.name for p in dest_dir.iterdir()] == ["out.bin"]
     finally:
         os.close(src_fd)
@@ -179,11 +206,14 @@ def test_copy_helper_cleanup_removes_renamed_created_file(tmp_path):
 
 
 def test_copy_helper_io_error_leaves_no_artifact(tmp_path, monkeypatch):
-    """T17d (SIMULATED). If fsync raises OSError mid-operation, the
-    created destination is removed by the safe cleanup and the
-    error propagates — no partial artifact is left behind, contrary
-    to the old code, which left the file on the reopen/hash error
-    path."""
+    """T17d (SIMULATED, rewritten round 2.12). If fsync raises
+    OSError mid-operation, the staged file is removed inside
+    private staging and the original error propagates — no
+    partial artifact is left behind, contrary to the old code,
+    which left the file on the reopen/hash error path. (The
+    cleanup-FAILURE reporting case — a cleanup that itself
+    fails must appear in the raised error — is T22f in
+    test_remediation2_12.py.)"""
     _src, src_fd, dest_dir, dir_fd, digest = _copy_setup(tmp_path)
 
     def raise_nospc(*_args, **_kwargs):
@@ -191,8 +221,9 @@ def test_copy_helper_io_error_leaves_no_artifact(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "fsync", raise_nospc)
     try:
-        with pytest.raises(OSError):
+        with pytest.raises(OSError) as excinfo:
             _copy_fd_verified(src_fd, dir_fd, "out.bin", digest)
+        assert excinfo.value.errno == errno.ENOSPC
         assert not (dest_dir / "out.bin").exists()
         assert list(dest_dir.iterdir()) == []
     finally:
@@ -207,21 +238,20 @@ def test_copy_helper_io_error_leaves_no_artifact(tmp_path, monkeypatch):
 def test_restore_fallback_dest_substitution_fails_closed(
         tmp_path, avbase, monkeypatch):
     """T18 (SIMULATED EXDEV trigger; ACTUAL destination
-    substitution). On the fd-copy fallback path, if the destination
-    basename is replaced after the verified copy but before the
-    restore completes, the restore fails closed: the source stays
-    quarantined, the manifest is untouched, and the substitute is
-    left intact."""
+    substitution; wording updated round 2.12). On the fd-copy
+    fallback path, if the destination basename is replaced after
+    fsync but before placement, placement atomically refuses the
+    occupied name: the restore fails closed, the source stays
+    quarantined, the manifest is untouched, and the substitute
+    is left intact. The post-placement window (swap after the
+    helper returns) is T22b in test_remediation2_12.py."""
     av, bad, finding, entry, substitute, sub_digest = _quarantine_and_swap(
         tmp_path, avbase)
     sub_bytes = substitute.read_bytes()
 
-    def raise_exdev(*_args, **_kwargs):
-        raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
-
     monkeypatch.setattr(
         "vektor_cloud.vektorbot_antivirus._renameat2_noreplace",
-        raise_exdev)
+        _exdev_for_move_only(entry["quarantined_name"]))
 
     def swap():
         os.replace(substitute, bad)
@@ -360,12 +390,9 @@ def test_restore_preserves_mode_and_timestamps_copy_fallback(
     are applied from the held descriptor."""
     av, bad, entry, mtime_ns = _quarantine_with_mode(tmp_path, avbase)
 
-    def raise_exdev(*_args, **_kwargs):
-        raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
-
     monkeypatch.setattr(
         "vektor_cloud.vektorbot_antivirus._renameat2_noreplace",
-        raise_exdev)
+        _exdev_for_move_only(entry["quarantined_name"]))
     restored = av.restore(entry["quarantined_name"])
     assert restored["method"] == "fd-copy"
     st = os.stat(bad)

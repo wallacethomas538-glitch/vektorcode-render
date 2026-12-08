@@ -89,6 +89,24 @@ def _quarantine_and_swap(tmp_path, avbase):
     sub_digest = hashlib.sha256(substitute.read_bytes()).hexdigest()
     return av, bad, finding, entry, substitute, sub_digest
 
+def _exdev_for_move_only(entry_name):
+    """A _renameat2_noreplace stand-in that fails ONLY the restore
+    move with EXDEV (cross-filesystem quarantine -> destination).
+    Placement inside the destination parent is same-filesystem
+    and must use the real syscall: the round 2.12 helper places
+    from private staging via renameat2, so a blanket EXDEV patch
+    would break placement instead of simulating the move."""
+    from vektor_cloud import vektorbot_antivirus as _avmod
+    real = _avmod._renameat2_noreplace
+
+    def selective(src_dir_fd, src_name, dst_dir_fd, dst_name):
+        if src_name == entry_name:
+            raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
+        return real(src_dir_fd, src_name, dst_dir_fd, dst_name)
+
+    return selective
+
+
 
 def _ctx(bot_id, tmp_path, av, approved=False):
     """A BotContext whose only backend is the antivirus one."""
@@ -390,11 +408,8 @@ def test_restore_src_substitution_copy_fallback(tmp_path, avbase, monkeypatch):
     def swap():
         os.replace(substitute, av.quarantine_dir / entry["quarantined_name"])
 
-    def raise_exdev(*_args, **_kwargs):
-        raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
-
     monkeypatch.setattr("vektor_cloud.vektorbot_antivirus._renameat2_noreplace",
-                        raise_exdev)
+                        _exdev_for_move_only(entry["quarantined_name"]))
     restored = av.restore(entry["quarantined_name"], _pre_move_hook=swap)
     assert restored["method"] == "fd-copy"
     assert restored["sha256"] == finding["sha256"]
@@ -653,11 +668,8 @@ def test_restore_cross_fs_fallback_simulated(tmp_path, avbase, monkeypatch):
     dest, and only then unlinks the src."""
     av, bad, finding, entry = _quarantine_flagged(tmp_path, avbase)
 
-    def raise_exdev(*_args, **_kwargs):
-        raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
-
     monkeypatch.setattr("vektor_cloud.vektorbot_antivirus._renameat2_noreplace",
-                        raise_exdev)
+                        _exdev_for_move_only(entry["quarantined_name"]))
     restored = av.restore(entry["quarantined_name"])
     assert restored["method"] == "fd-copy"
     assert restored["sha256"] == finding["sha256"]
@@ -674,11 +686,8 @@ def test_restore_cross_fs_fallback_refuses_planted_dest(tmp_path, avbase,
     av, bad, finding, entry = _quarantine_flagged(tmp_path, avbase)
     bad.write_bytes(b"planted-victim-bytes")
 
-    def raise_exdev(*_args, **_kwargs):
-        raise OSError(errno.EXDEV, os.strerror(errno.EXDEV))
-
     monkeypatch.setattr("vektor_cloud.vektorbot_antivirus._renameat2_noreplace",
-                        raise_exdev)
+                        _exdev_for_move_only(entry["quarantined_name"]))
     with pytest.raises(ValueError, match="restore refused"):
         av.restore(entry["quarantined_name"])
     assert bad.read_bytes() == b"planted-victim-bytes"

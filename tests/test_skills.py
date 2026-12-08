@@ -581,11 +581,17 @@ class InstallHardeningTest(unittest.TestCase):
             _copy_skill_tree(src, self.base / "copy-out3")
 
     def test_copy_mid_traversal_swap(self):
-        # A directory swapped for a symlink DURING the copy: the
-        # first subdir holds many small files so the copy is still
-        # running when the swap lands on the last subdir. The copy
-        # must refuse the symlinked directory and never copy through
-        # it to the outside marker.
+        # T23 (ACTUAL, rewritten round 2.12). A directory swapped
+        # for a symlink DURING the copy: the copy is paused
+        # DETERMINISTICALLY at the traversal boundary by the
+        # _on_before_dir seam — the swap lands while the copy
+        # thread waits, not whenever a file count happens to
+        # slow it down (round 2.11 review: the old version
+        # assumed 1,000 small files would slow the copy enough,
+        # with no synchronization, and failed the push CI run).
+        # The copy must refuse the symlinked directory, never
+        # copy through it to the outside marker, and never
+        # create the refused directory at the destination.
         outside = self.base / "swap-outside"
         outside.mkdir()
         (outside / "marker.txt").write_text("outside content")
@@ -600,22 +606,84 @@ class InstallHardeningTest(unittest.TestCase):
         (target_dir / "orig.txt").write_text("original")
         dst = self.base / "swap-out"
         errors = []
+        reached = threading.Event()
+        proceed = threading.Event()
 
         def _copy():
             try:
-                _copy_skill_tree(src, dst)
+                def on_before_dir(name):
+                    if name == "zzz-target":
+                        reached.set()
+                        proceed.wait(timeout=30)
+
+                _copy_skill_tree(src, dst, _on_before_dir=on_before_dir)
             except Exception as exc:  # noqa: BLE001 — asserted below
                 errors.append(exc)
 
         thread = threading.Thread(target=_copy, daemon=True)
         thread.start()
+        self.assertTrue(reached.wait(timeout=30),
+                        "copy never reached zzz-target")
         shutil.rmtree(target_dir)
         (src / "zzz-target").symlink_to(outside, target_is_directory=True)
+        proceed.set()
         thread.join(timeout=30)
         self.assertFalse(thread.is_alive())
         self.assertEqual(len(errors), 1, errors)
         self.assertIsInstance(errors[0], ValueError)
         self.assertFalse((dst / "zzz-target" / "marker.txt").exists())
+        self.assertFalse((dst / "zzz-target").exists())
+
+    def test_install_mid_traversal_swap_leaves_no_partial_install(self):
+        # T23b (ACTUAL). The same deterministic swap, at the
+        # install level: install_skill must refuse AND leave no
+        # partial installation — no destination directory and no
+        # staging leftover — while a previously installed skill
+        # stays untouched.
+        outside = self.base / "swap-outside2"
+        outside.mkdir()
+        (outside / "marker.txt").write_text("outside content")
+        src = self._bad_src("swap-install")
+        (src / "SKILL.md").write_text(SKILL_MD)
+        slow = src / "aaa-slow"
+        slow.mkdir()
+        for i in range(200):
+            (slow / f"f{i:04d}.txt").write_text("x")
+        target_dir = src / "zzz-target"
+        target_dir.mkdir()
+        (target_dir / "orig.txt").write_text("original")
+        errors = []
+        reached = threading.Event()
+        proceed = threading.Event()
+
+        def on_before_dir(name):
+            if name == "zzz-target":
+                reached.set()
+                proceed.wait(timeout=30)
+
+        def _install():
+            try:
+                install_skill(src, self.dest_root, "swap-demo",
+                              _on_before_dir=on_before_dir)
+            except Exception as exc:  # noqa: BLE001 — asserted below
+                errors.append(exc)
+
+        thread = threading.Thread(target=_install, daemon=True)
+        thread.start()
+        self.assertTrue(reached.wait(timeout=30),
+                        "copy never reached zzz-target")
+        shutil.rmtree(target_dir)
+        (src / "zzz-target").symlink_to(outside, target_is_directory=True)
+        proceed.set()
+        thread.join(timeout=30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIsInstance(errors[0], ValueError)
+        self.assertFalse((self.dest_root / "swap-demo").exists())
+        leftovers = [p.name for p in self.dest_root.iterdir()
+                     if p.name.startswith(".swap-demo.staging-")]
+        self.assertEqual(leftovers, [])
+        self.assertTrue((self.dest_root / "demo" / "SKILL.md").exists())
 
     def test_discover_skips_dot_prefixed_entries(self):
         # Staging/backup leftovers must never appear as skills in a
