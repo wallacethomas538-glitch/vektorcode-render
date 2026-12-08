@@ -242,6 +242,36 @@ def _default_receipt_sink(action, detail, sensitive=False, approved=False):
     return entry["id"]
 
 
+def _try_quarantine_staged(av, staged_path, reasons, expected_sha256,
+                         engine):
+    """Quarantine a staged file after a scan hit (round 2.9).
+
+    Returns (entry, None) on success. On refusal — the staged file
+    changed after the scan — discards the staged copy and returns
+    (None, inconclusive_result): the download is not verified, so it
+    is not stored, executed, or labeled infected.
+    """
+    try:
+        # Pass the digest of the object actually scanned, so
+        # quarantine refuses the move if the staged file was swapped
+        # after the scan.
+        entry = av.quarantine(staged_path, reasons, expected_sha256)
+    except (ValueError, OSError):
+        try:
+            staged_path.unlink()
+        except OSError:
+            pass
+        return None, {"clean": False, "usable": False,
+                      "status": "inconclusive", "engine": engine,
+                      "findings": [], "quarantined": None,
+                      "reason": ("quarantine refused: staged file changed "
+                                 "after scan; scan result cannot be trusted"),
+                      "note": ("staged file changed between scan and "
+                               "quarantine; file discarded, not stored or "
+                               "executed, and not labeled infected")}
+    return entry, None
+
+
 def scan_bytes(data: bytes, filename: str, av: Antivirus, ctx=None) -> dict:
     """Scan downloaded/imported bytes BEFORE storage or use.
 
@@ -276,7 +306,11 @@ def scan_bytes(data: bytes, filename: str, av: Antivirus, ctx=None) -> dict:
         reasons = []
         for f in findings:
             reasons.extend(f.get("reasons", []))
-        entry = av.quarantine(staged_path, reasons)
+        entry, refused = _try_quarantine_staged(
+            av, staged_path, reasons, findings[0].get("sha256"),
+            report.get("engine"))
+        if refused is not None:
+            return refused
         result = {"clean": False, "usable": False, "status": "infected",
                   "engine": report.get("engine"),
                   "findings": findings, "quarantined": entry,
@@ -841,15 +875,25 @@ def work_antivirus(ctx, task, params):
                 "target": target, "engine": report.get("engine"),
                 "staged": True,
                 "note": report.get("reason"),
-                "findings": [], "quarantined": []}
+                "findings": [], "quarantined": [],
+                "quarantine_refused": []}
     quarantined = []
+    quarantine_refused = []
     if params.get("quarantine") and ctx.approved:
         for f in findings:
             try:
+                # Round 2.9: pass the digest of the object actually
+                # scanned, so quarantine refuses the move if the file
+                # was swapped after the scan.
                 quarantined.append(av.quarantine(f["path"],
-                                                 f.get("reasons", [])))
-            except (ValueError, OSError):
-                pass
+                                                 f.get("reasons", []),
+                                                 f.get("sha256")))
+            except (ValueError, OSError) as exc:
+                # Round 2.9: the file changed between scan and
+                # quarantine — refuse that file, keep going, and say
+                # so instead of silently skipping it.
+                quarantine_refused.append(
+                    {"path": f["path"], "reason": str(exc)})
     detection_note = ("; detection-only integrity (see note)"
                       if report.get("integrity") == "detection-only"
                       else "")
@@ -858,11 +902,14 @@ def work_antivirus(ctx, task, params):
                        f"{report.get('engine')}: {len(findings)} findings"
                        + detection_note
                        + (f"; {len(quarantined)} quarantined" if quarantined
-                          else "; nothing quarantined (report-only)"),
+                          else "; nothing quarantined (report-only)")
+                       + (f"; {len(quarantine_refused)} quarantine refused"
+                          if quarantine_refused else ""),
             "target": target, "engine": report.get("engine"),
             "staged": report.get("staged", False),
             "note": report.get("reason"),
-            "findings": findings[:40], "quarantined": quarantined}
+            "findings": findings[:40], "quarantined": quarantined,
+            "quarantine_refused": quarantine_refused}
 
 
 def work_aegis(ctx, task, params):

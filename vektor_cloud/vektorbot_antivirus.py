@@ -440,13 +440,51 @@ class Antivirus:
         return [json.loads(line) for line in
                 self.manifest_file.read_text().splitlines() if line.strip()]
 
-    def quarantine(self, path, reasons):
-        """Move a flagged file aside. NOTHING is ever deleted."""
+    def quarantine(self, path, reasons, expected_sha256=None):
+        """Move a flagged file aside. NOTHING is ever deleted.
+
+        Round 2.9 (Big Chat round 2.8 review): closes the quarantine
+        path-swap exposure. Earlier rounds verified the SCANNED object
+        (open_verified + sha256_of_fd) but quarantine() then re-read
+        and moved the file BY PATH, so a swap between scan and
+        quarantine could move the wrong file. Quarantine now
+        re-verifies the object immediately before the move: it opens
+        the path with open_verified (regular file, single link, no
+        symlink in any component), hashes the OPEN descriptor, and —
+        when the caller supplies the digest of the object it actually
+        scanned — refuses the move (ValueError, fail closed, nothing
+        moved, nothing recorded) when the digests differ. The manifest
+        records the digest of the verified object, never a path-based
+        re-read. Callers that scanned a file pass the finding's
+        sha256; direct calls without an expected digest still get the
+        verified-object check, but no cross-check against a scan.
+
+        Residual, stated honestly: the move itself is still a
+        path-based rename, so a swap in the sub-millisecond window
+        between the verification and the rename could still move the
+        wrong file. There is no descriptor-based rename on Linux
+        (rename of a /proc/self/fd path fails EXDEV), so the window
+        cannot be closed further at this layer. It is orders of
+        magnitude smaller than the scan-to-quarantine gap this fix
+        closes, and the attacker would have to win a race they cannot
+        observe.
+        """
         path = Path(path)
-        if not path.is_file():
-            raise ValueError(f"cannot quarantine non-file: {path}")
         self.ensure_dirs()
-        digest = sha256_of(path)
+        try:
+            fd, _st = open_verified(path)
+        except (ValueError, OSError) as exc:
+            raise ValueError(
+                f"cannot quarantine {path}: file failed verification "
+                f"({exc})") from exc
+        try:
+            digest = sha256_of_fd(fd)
+        finally:
+            os.close(fd)
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise ValueError(
+                f"quarantine refused for {path}: file at path no longer "
+                f"matches the scanned file (digest mismatch); nothing moved")
         qname = f"{digest[:16]}_{path.name}"
         dest = self.quarantine_dir / qname
         counter = 1

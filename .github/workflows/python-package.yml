@@ -16,7 +16,10 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         pip install -r requirements.txt
-        pip install pytest flake8 numpy livekit-agents
+        # Pinned to the exact versions from the Dec 7, 2026 passing CI
+        # run (round 2.9, Big Chat requirement 3): unpinned installs
+        # are not reproducible.
+        pip install pytest==9.2.0 flake8==7.5.0 numpy==2.5.5 livekit-agents==1.9.1
     - name: Lint with flake8
       run: |
         # stop the build if there are Python syntax errors or undefined names
