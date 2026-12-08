@@ -33,11 +33,13 @@ What it DOES do, safely:
 
 Scope: local filesystem only. No network calls, ever.
 """
+import errno
 import hashlib
 import json
 import os
-import shutil
+import platform
 import stat as statmod
+import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -122,10 +124,13 @@ def open_verified(path):
       writer; the descriptor type is verified with fstat() before any
       content is read, and non-regular files are refused.
 
-    Returns (fd, stat_result). The caller MUST read from the fd — never
-    re-open by path — and close it. Raises ValueError for a multi-link
-    file or a non-regular file. A symlink in any component fails the
-    open with OSError (ELOOP from O_NOFOLLOW, or ENOTDIR for a symlinked
+    Returns (fd, stat_result, parent_dir_fd). The caller MUST read
+    from the fd — never re-open by path — and close it, and must
+    also close parent_dir_fd (the descriptor of the directory that
+    holds the final component, kept open from the component walk;
+    round 2.10). Raises ValueError for a multi-link file or a
+    non-regular file. A symlink in any component fails the open
+    with OSError (ELOOP from O_NOFOLLOW, or ENOTDIR for a symlinked
     directory); OSError is also raised when the open or the fstat fails
     (link count unknown: fail closed).
     """
@@ -136,6 +141,7 @@ def open_verified(path):
     if not parts:
         raise ValueError(f"scan target must be a file: {path}")
     cur = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    parent_fd = None
     try:
         for i, comp in enumerate(parts):
             last = i == len(parts) - 1
@@ -146,7 +152,13 @@ def open_verified(path):
             else:
                 flags |= os.O_DIRECTORY
             nxt = os.open(comp, flags, dir_fd=cur)
-            os.close(cur)
+            if last:
+                # Keep the parent directory descriptor open: the
+                # caller uses it for descriptor-bound unlinks
+                # (round 2.10) instead of re-resolving the path.
+                parent_fd = cur
+            else:
+                os.close(cur)
             cur = nxt
             if last:
                 st = os.fstat(cur)
@@ -157,9 +169,11 @@ def open_verified(path):
                     raise ValueError(
                         f"file has multiple hard links; scanning refused "
                         f"(could alias a secret file): {path}")
-                return cur, st
+                return cur, st, parent_fd
     except BaseException:
         os.close(cur)
+        if parent_fd is not None:
+            os.close(parent_fd)
         raise
     raise ValueError(f"scan target must be a file: {path}")
 
@@ -183,6 +197,244 @@ def sha256_of(path):
         for chunk in iter(lambda: f.read(_CHUNK), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+# --- Round 2.10 (Big Chat round 2.9 review, REV4 design) --------------------
+#
+# Quarantine is an INDEPENDENT COPY from the verified descriptor —
+# never a hard link, never a path-based move. A hard link shares the
+# inode, so a surviving link or an already-open writable descriptor
+# could modify the "quarantined" bytes after verification. The copy
+# is a fresh inode no other reference can reach, and its bytes are
+# digest-verified before the original path is unlinked.
+#
+# Restore moves with renameat2(RENAME_NOREPLACE) through HELD
+# directory descriptors, never full paths, and verifies the moved
+# object by descriptor afterwards. The cross-filesystem fallback is
+# the same verified copy, read from the held source descriptor.
+
+
+class QuarantinePartialError(ValueError):
+    """Raised when quarantine() retained a verified copy but could
+    not unlink the original (round 2.10 REV3): the path no longer
+    names the verified object, or the unlink failed. Carries the
+    manifest entry (status "quarantine_partial") in .entry. A
+    ValueError subclass so existing refusal handlers still catch
+    it; callers that must distinguish a partial quarantine from a
+    refusal catch this class first."""
+
+    def __init__(self, message, entry):
+        super().__init__(message)
+        self.entry = entry
+
+
+def _identity_matches(dir_fd, basename, exp_dev, exp_ino):
+    """Narrow identity check (round 2.10 REV3): open basename via
+    the held parent dir_fd (O_RDONLY | O_NOFOLLOW | O_NONBLOCK),
+    fstat it, and compare (st_dev, st_ino) with the expected pair.
+    Returns (matched, nlink): matched is True only when the fresh
+    no-follow lookup names a regular file with the expected
+    identity; nlink is the link count observed on that fresh
+    lookup, or None when no lookup could be made.
+
+    This check is deliberately SEPARATE from open_verified(): it
+    enforces NO link-count rule. The multi-link refusal lives in
+    open_verified at verification time (a file already multi-linked
+    then could alias a secret); a link added AFTER verification
+    does not invalidate the verified object's identity, and the
+    count observed here is recorded in the manifest
+    ("nlink_at_identity_check") rather than blocking the unlink.
+    An open failure, a non-regular file, or a dev/ino mismatch
+    all mean False — never an exception for a mismatch."""
+    try:
+        fd = os.open(basename,
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=dir_fd)
+    except OSError:
+        return False, None
+    try:
+        st = os.fstat(fd)
+        nlink = st.st_nlink
+        if not statmod.S_ISREG(st.st_mode):
+            return False, nlink
+        return (st.st_dev, st.st_ino) == (exp_dev, exp_ino), nlink
+    except OSError:
+        return False, None
+    finally:
+        os.close(fd)
+
+
+def _write_all(fd, data):
+    """Write every byte (os.write may write partially)."""
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        view = view[n:]
+
+
+def _copy_fd_verified(src_fd, dest_dir_fd, dest_name, expected_sha256,
+                      _mid_copy_hook=None):
+    """Copy bytes from an open source descriptor into a new,
+    exclusively created file (round 2.10). The copy is read from
+    the descriptor — never from a path — so a path swap during the
+    copy cannot substitute other bytes. The destination is created
+    with O_CREAT | O_EXCL (mode 0600) via the held destination
+    directory descriptor; fsync runs before verification.
+
+    Returns (stream_digest, disk_digest): the SHA-256 of the bytes
+    written, and the SHA-256 of the destination re-read from disk
+    by descriptor. Both must equal expected_sha256; the caller
+    checks that (or this function raises).
+
+    Raises FileExistsError when dest_name already exists (atomic
+    refusal — nothing created, nothing deleted). Raises ValueError
+    on a digest mismatch (the partial destination is deleted
+    first). Raises OSError on any other I/O failure (the partial
+    destination is deleted first)."""
+    os.lseek(src_fd, 0, os.SEEK_SET)
+    h = hashlib.sha256()
+    dfd = os.open(dest_name,
+                  os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+                  dir_fd=dest_dir_fd)
+    try:
+        first = True
+        while True:
+            chunk = os.read(src_fd, _CHUNK)
+            if not chunk:
+                break
+            h.update(chunk)
+            _write_all(dfd, chunk)
+            if first and _mid_copy_hook is not None:
+                first = False
+                _mid_copy_hook()
+        os.fsync(dfd)
+    except BaseException:
+        os.close(dfd)
+        try:
+            os.unlink(dest_name, dir_fd=dest_dir_fd)
+        except OSError:
+            pass
+        raise
+    os.close(dfd)
+    stream_digest = h.hexdigest()
+    rfd = os.open(dest_name, os.O_RDONLY | os.O_NOFOLLOW,
+                  dir_fd=dest_dir_fd)
+    try:
+        disk_digest = sha256_of_fd(rfd)
+    finally:
+        os.close(rfd)
+    if stream_digest != expected_sha256 or disk_digest != expected_sha256:
+        try:
+            os.unlink(dest_name, dir_fd=dest_dir_fd)
+        except OSError:
+            pass
+        raise ValueError(
+            "copied bytes failed digest verification "
+            f"(expected {expected_sha256}, stream {stream_digest}, "
+            f"disk {disk_digest}); destination deleted")
+    return stream_digest, disk_digest
+
+
+# --- renameat2(RENAME_NOREPLACE) (round 2.10) -------------------------------
+#
+# renameat2 with RENAME_NOREPLACE is the atomic no-overwrite move:
+# it fails with EEXIST when the destination exists instead of
+# replacing it. It needs the raw syscall (no stdlib binding); the
+# syscall number is architecture-dependent. When renameat2 is
+# unavailable the caller falls back to the verified copy above —
+# never to a path-based move.
+_RENAMEAT2_NR = {
+    "x86_64": 316,
+    "aarch64": 276,
+}
+_RENAME_NOREPLACE = 0x1
+
+
+class Renameat2UnavailableError(OSError):
+    """Raised only when renameat2 cannot exist on this platform:
+    not Linux, unknown architecture, or the syscall failed with
+    ENOSYS. It is a documented CAPABILITY-unavailable condition —
+    the only renameat2 failure that permits the verified-copy
+    fallback (round 2.10, same pattern as MemfdUnavailableError).
+    Any other syscall failure (EEXIST, EXDEV, EACCES, ...) is an
+    operational result the caller must handle explicitly, not a
+    capability question. It subclasses OSError so existing except
+    OSError handlers still catch it; callers that must distinguish
+    the two catch this class first."""
+
+
+def _renameat2_noreplace(src_dir_fd, src_name, dst_dir_fd, dst_name):
+    """Atomic rename that refuses an existing destination (round
+    2.10). All four path components are descriptors / basenames —
+    no full-path resolution happens here. Returns None on success.
+    Raises Renameat2UnavailableError only when the platform
+    genuinely cannot provide renameat2: non-Linux OS, unknown
+    architecture, or ENOSYS. Raises FileExistsError when the
+    destination exists (atomic refusal — nothing moved). Raises
+    OSError for any other failure (EXDEV: cross-filesystem — the
+    caller falls back to a verified copy; anything else: fail
+    closed). The syscall number is architecture-dependent; an
+    unknown architecture raises instead of guessing a number."""
+    import ctypes
+    if sys.platform != "linux":
+        raise Renameat2UnavailableError(
+            "renameat2 unavailable: not Linux "
+            f"(sys.platform={sys.platform!r})")
+    nr = _RENAMEAT2_NR.get(platform.machine())
+    if nr is None:
+        raise Renameat2UnavailableError(
+            "renameat2 unavailable: unknown architecture "
+            f"{platform.machine()}")
+    libc = ctypes.CDLL(None, use_errno=True)
+    ret = libc.syscall(nr, src_dir_fd, src_name.encode("utf-8"),
+                       dst_dir_fd, dst_name.encode("utf-8"),
+                       _RENAME_NOREPLACE)
+    if ret < 0:
+        err = ctypes.get_errno()
+        if err == errno.ENOSYS:
+            raise Renameat2UnavailableError(err, os.strerror(err))
+        if err == errno.EEXIST:
+            raise FileExistsError(err, os.strerror(err))
+        raise OSError(err, os.strerror(err))
+    return None
+
+
+def _walk_parent_dir(path):
+    """Walk the parent components of an absolute path with
+    O_NOFOLLOW (round 2.10 REV2), creating missing components with
+    mkdirat and refusing a symlink component. Returns (dir_fd,
+    basename); the caller MUST close dir_fd. The walk never
+    returns to full-path resolution afterwards: the caller uses
+    the held descriptor plus the basename for every later
+    operation on that directory. Raises ValueError on a symlink
+    or non-directory component; OSError on I/O errors."""
+    apath = os.path.abspath(os.fspath(path))
+    parts = [p for p in apath.split(os.sep) if p]
+    if not parts:
+        raise ValueError(f"destination path has no parent: {path}")
+    parent_parts, base = parts[:-1], parts[-1]
+    cur = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for comp in parent_parts:
+            try:
+                nxt = os.open(comp,
+                              os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                              dir_fd=cur)
+            except FileNotFoundError:
+                os.mkdir(comp, 0o777, dir_fd=cur)
+                nxt = os.open(comp,
+                              os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                              dir_fd=cur)
+            except OSError as exc:
+                raise ValueError(
+                    "destination parent component "
+                    f"{comp!r} is not a usable directory ({exc})") from exc
+            os.close(cur)
+            cur = nxt
+        return cur, base
+    except BaseException:
+        os.close(cur)
+        raise
 
 
 class Antivirus:
@@ -290,7 +542,7 @@ class Antivirus:
             # it — never re-open by path — so a path swap between the
             # check and the read cannot substitute another file.
             try:
-                fd, st = open_verified(path)
+                fd, st, parent_fd = open_verified(path)
             except (ValueError, OSError):
                 continue
             try:
@@ -300,6 +552,7 @@ class Antivirus:
                 continue
             finally:
                 os.close(fd)
+                os.close(parent_fd)
             reasons = []
             if digest in blocklist:
                 reasons.append(("high", "SHA256 matches local blocklist"))
@@ -333,7 +586,7 @@ class Antivirus:
         # multi-link descriptor on a directly named file raises
         # (scan_file's contract); an unreadable file yields no findings.
         try:
-            fd, st = open_verified(path)
+            fd, st, parent_fd = open_verified(path)
         except ValueError:
             raise
         except OSError:
@@ -347,6 +600,7 @@ class Antivirus:
                     "findings": []}
         finally:
             os.close(fd)
+            os.close(parent_fd)
         reasons = []
         if digest in self.load_blocklist():
             reasons.append(("high", "SHA256 matches local blocklist"))
@@ -440,85 +694,449 @@ class Antivirus:
         return [json.loads(line) for line in
                 self.manifest_file.read_text().splitlines() if line.strip()]
 
-    def quarantine(self, path, reasons, expected_sha256=None):
-        """Move a flagged file aside. NOTHING is ever deleted.
+    def quarantine(self, path, reasons, expected_sha256=None,
+                   _pre_copy_hook=None, _pre_identity_hook=None,
+                   _pre_unlink_hook=None, _mid_copy_hook=None):
+        """Quarantine a flagged file by INDEPENDENT COPY. NOTHING is
+        ever deleted, and no hard link is ever created.
 
-        Round 2.9 (Big Chat round 2.8 review): closes the quarantine
-        path-swap exposure. Earlier rounds verified the SCANNED object
-        (open_verified + sha256_of_fd) but quarantine() then re-read
-        and moved the file BY PATH, so a swap between scan and
-        quarantine could move the wrong file. Quarantine now
-        re-verifies the object immediately before the move: it opens
-        the path with open_verified (regular file, single link, no
-        symlink in any component), hashes the OPEN descriptor, and —
-        when the caller supplies the digest of the object it actually
-        scanned — refuses the move (ValueError, fail closed, nothing
-        moved, nothing recorded) when the digests differ. The manifest
-        records the digest of the verified object, never a path-based
-        re-read. Callers that scanned a file pass the finding's
-        sha256; direct calls without an expected digest still get the
-        verified-object check, but no cross-check against a scan.
+        Round 2.10 (Big Chat round 2.9 review, REV4 design): closes
+        both the scan-to-quarantine path swap (round 2.9) and the
+        verify-to-rename race (round 2.9 residual). The verified
+        descriptor is held open for the whole operation and the
+        quarantine entry is copied FROM that descriptor — never
+        moved by path, never linked by inode. A hard link would
+        share the inode, so a surviving link or an already-open
+        writable descriptor could modify the "quarantined" bytes
+        after verification; the copy is a fresh inode no other
+        reference can reach. The copy is digest-verified (stream
+        digest of the bytes written, plus a re-read from disk, both
+        against the verified digest) BEFORE the original path is
+        unlinked, and a failed verification deletes the copy and
+        fails closed. When the caller supplies the digest of the
+        object it actually scanned, a mismatch refuses the copy
+        (ValueError, fail closed, nothing copied, nothing
+        recorded).
 
-        Residual, stated honestly: the move itself is still a
-        path-based rename, so a swap in the sub-millisecond window
-        between the verification and the rename could still move the
-        wrong file. There is no descriptor-based rename on Linux
-        (rename of a /proc/self/fd path fails EXDEV), so the window
-        cannot be closed further at this layer. It is orders of
-        magnitude smaller than the scan-to-quarantine gap this fix
-        closes, and the attacker would have to win a race they cannot
-        observe.
+        Unlink contract (REV3): the basename is NOT the inode. Just
+        before unlinking, _identity_matches() re-checks that the
+        path still names the verified object (device + inode, via
+        the held parent directory descriptor). If it does not, the
+        outcome is "quarantine_partial": the verified copy is
+        retained, the manifest records status "quarantine_partial",
+        the original path is left untouched, and
+        QuarantinePartialError is raised. If it does, the original
+        is unlinked via unlinkat() on the held parent descriptor,
+        immediately, with no other work between the check and the
+        unlink.
+
+        Link-count policy (REV3, stated explicitly — the initial
+        rule is NOT weakened): open_verified() still refuses a file
+        that is already multi-linked at verification time (it could
+        alias a secret file). A link added AFTER verification does
+        not block the unlink; the count observed during the
+        identity check is recorded as "nlink_at_identity_check".
+
+        Residual, stated honestly: the identity-check-to-unlink
+        pair is NOT atomic. A swap inside that pair can still
+        delete the substituted entry, and the implementation cannot
+        detect it — the operation reports success. The window is a
+        single check-then-unlink syscall pair with no other work
+        between them. The bounded harm is the deletion of a
+        substitute entry, which an attacker with directory write
+        access could delete directly. inotify/fanotify watching
+        was considered and rejected as out of scope for this round.
+
+        The _*_hook parameters are TEST-ONLY seams for
+        deterministic race injection (round 2.10 test plan). They
+        default to None and are never passed on production paths.
         """
         path = Path(path)
         self.ensure_dirs()
         try:
-            fd, _st = open_verified(path)
+            fd, st, parent_fd = open_verified(path)
         except (ValueError, OSError) as exc:
             raise ValueError(
                 f"cannot quarantine {path}: file failed verification "
                 f"({exc})") from exc
+        qdir_fd = None
+        dest_name = None
         try:
             digest = sha256_of_fd(fd)
+            if expected_sha256 is not None and digest != expected_sha256:
+                raise ValueError(
+                    f"quarantine refused for {path}: file at path no longer "
+                    f"matches the scanned file (digest mismatch); nothing moved")
+            if _pre_copy_hook is not None:
+                _pre_copy_hook()
+            qdir_fd = os.open(self.quarantine_dir,
+                              os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            qname = f"{digest[:16]}_{path.name}"
+            counter = 0
+            try:
+                while True:
+                    name = (qname if counter == 0
+                            else f"{digest[:16]}_{counter}_{path.name}")
+                    try:
+                        _copy_fd_verified(fd, qdir_fd, name, digest,
+                                          _mid_copy_hook)
+                        dest_name = name
+                        break
+                    except FileExistsError:
+                        counter += 1
+            except ValueError as exc:
+                raise ValueError(
+                    f"quarantine refused for {path}: copy failed "
+                    f"verification ({exc}); nothing moved") from exc
+            if _pre_identity_hook is not None:
+                _pre_identity_hook()
+            matched, nlink = _identity_matches(
+                parent_fd, path.name, st.st_dev, st.st_ino)
+            if not matched:
+                entry = {"quarantined_name": dest_name,
+                         "original_path": str(path),
+                         "sha256": digest,
+                         "quarantined_at": datetime.now(
+                             timezone.utc).isoformat(),
+                         "reasons": reasons,
+                         "status": "quarantine_partial",
+                         "method": "fd-copy",
+                         "nlink_at_identity_check": nlink,
+                         "reason": ("original path no longer names the "
+                                    "verified object; verified copy "
+                                    "retained, original left untouched")}
+                self._manifest_append(entry)
+                raise QuarantinePartialError(
+                    f"quarantine partial for {path}: original path no "
+                    f"longer names the verified object; verified copy "
+                    f"retained, original left untouched", entry)
+            if _pre_unlink_hook is not None:
+                _pre_unlink_hook()
+            try:
+                os.unlink(path.name, dir_fd=parent_fd)
+            except OSError as exc:
+                entry = {"quarantined_name": dest_name,
+                         "original_path": str(path),
+                         "sha256": digest,
+                         "quarantined_at": datetime.now(
+                             timezone.utc).isoformat(),
+                         "reasons": reasons,
+                         "status": "quarantine_partial",
+                         "method": "fd-copy",
+                         "nlink_at_identity_check": nlink,
+                         "reason": ("unlink failed "
+                                    f"({exc}); verified copy retained, "
+                                    "original left untouched")}
+                self._manifest_append(entry)
+                raise QuarantinePartialError(
+                    f"quarantine partial for {path}: unlink failed "
+                    f"({exc}); verified copy retained, original left "
+                    f"untouched", entry)
+            entry = {"quarantined_name": dest_name,
+                     "original_path": str(path),
+                     "sha256": digest,
+                     "quarantined_at": datetime.now(
+                         timezone.utc).isoformat(),
+                     "reasons": reasons,
+                     "status": "quarantined",
+                     "method": "fd-copy",
+                     "nlink_at_identity_check": nlink}
+            self._manifest_append(entry)
+            return entry
         finally:
             os.close(fd)
-        if expected_sha256 is not None and digest != expected_sha256:
-            raise ValueError(
-                f"quarantine refused for {path}: file at path no longer "
-                f"matches the scanned file (digest mismatch); nothing moved")
-        qname = f"{digest[:16]}_{path.name}"
-        dest = self.quarantine_dir / qname
-        counter = 1
-        while dest.exists():
-            dest = self.quarantine_dir / f"{digest[:16]}_{counter}_{path.name}"
-            counter += 1
-        shutil.move(str(path), str(dest))
-        entry = {"quarantined_name": dest.name,
-                 "original_path": str(path),
-                 "sha256": digest,
-                 "quarantined_at": datetime.now(timezone.utc).isoformat(),
-                 "reasons": reasons,
-                 "status": "quarantined"}
-        self._manifest_append(entry)
-        return entry
+            os.close(parent_fd)
+            if qdir_fd is not None:
+                os.close(qdir_fd)
 
-    def restore(self, quarantined_name):
-        """Move a quarantined file back to its original path."""
+    def restore(self, quarantined_name,
+                _pre_move_hook=None, _pre_cleanup_hook=None,
+                _pre_cleanup_unlink_hook=None,
+                _pre_availability_hook=None):
+        """Move a quarantined file back to its original path — by
+        descriptor, never by path alone (round 2.10, REV4 design).
+
+        The quarantined source is verified from its descriptor
+        (openat via the held quarantine directory descriptor,
+        hashed, compared to the manifest digest) before anything
+        moves; a mismatch refuses the restore with the source
+        preserved. The destination parent is walked with O_NOFOLLOW
+        and held as a descriptor; missing components are created
+        with mkdirat and a symlink component refuses the restore.
+        The move itself is renameat2(RENAME_NOREPLACE) through the
+        HELD source and destination parent descriptors, which
+        refuses an existing destination atomically — a planted file
+        at the destination is never overwritten, and both the
+        planted destination and the quarantined source are
+        preserved. When renameat2 is unavailable (ENOSYS) or the
+        move is cross-filesystem (EXDEV), the fallback copies from
+        the HELD source descriptor into an O_EXCL destination,
+        verifies the copy's digest, and only then removes the
+        source. There is no os.link middle layer (two code paths
+        only). The moved object is verified by descriptor after
+        the move; a mismatch routes to the integrity-failure
+        recovery below instead of completing silently.
+
+        Refusals raise ValueError (fail closed, nothing moved,
+        manifest untouched), consistent with quarantine(). The
+        manifest is updated only after the move succeeds.
+
+        The _*_hook parameters are TEST-ONLY seams for
+        deterministic race injection (round 2.10 test plan). They
+        default to None and are never passed on production paths.
+        """
         entries = self._manifest_read()
         match = next((e for e in entries
                       if e["quarantined_name"] == quarantined_name
                       and e["status"] == "quarantined"), None)
         if not match:
             raise ValueError(f"no quarantined entry named {quarantined_name!r}")
-        src = self.quarantine_dir / quarantined_name
+        expected = match["sha256"]
         dest = Path(match["original_path"])
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src), str(dest))
+        self.ensure_dirs()
+        qdir_fd = os.open(self.quarantine_dir,
+                          os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        src_fd = None
+        dest_parent_fd = None
+        try:
+            try:
+                src_fd = os.open(quarantined_name,
+                                 os.O_RDONLY | os.O_NOFOLLOW,
+                                 dir_fd=qdir_fd)
+            except OSError as exc:
+                raise ValueError(
+                    f"restore refused for {quarantined_name!r}: "
+                    f"quarantined file is missing or unreadable "
+                    f"({exc}); nothing moved") from exc
+            src_digest = sha256_of_fd(src_fd)
+            if src_digest != expected:
+                raise ValueError(
+                    f"restore refused for {quarantined_name!r}: "
+                    "quarantined file no longer matches its manifest "
+                    "digest; source preserved, destination untouched")
+            try:
+                dest_parent_fd, dest_base = _walk_parent_dir(dest)
+            except ValueError as exc:
+                raise ValueError(
+                    f"restore refused for {quarantined_name!r}: "
+                    f"({exc}); source and destination preserved") from exc
+            if _pre_move_hook is not None:
+                _pre_move_hook()
+            moved = False
+            try:
+                _renameat2_noreplace(qdir_fd, quarantined_name,
+                                     dest_parent_fd, dest_base)
+                moved = True
+            except Renameat2UnavailableError:
+                moved = False
+            except FileExistsError as exc:
+                raise ValueError(
+                    f"restore refused for {quarantined_name!r}: "
+                    f"destination already exists ({dest}); source and "
+                    f"destination preserved") from exc
+            except OSError as exc:
+                if exc.errno == errno.EXDEV:
+                    moved = False
+                else:
+                    raise
+            if moved:
+                dest_fd = None
+                try:
+                    try:
+                        dest_fd = os.open(dest_base,
+                                          os.O_RDONLY | os.O_NOFOLLOW,
+                                          dir_fd=dest_parent_fd)
+                        observed = sha256_of_fd(dest_fd)
+                    except OSError as exc:
+                        self._restore_integrity_failure(
+                            entries, match, quarantined_name,
+                            dest_parent_fd, dest_base, None, None,
+                            qdir_fd, _pre_cleanup_hook,
+                            _pre_cleanup_unlink_hook,
+                            _pre_availability_hook,
+                            f"destination could not be opened for "
+                            f"verification ({exc})")
+                    if observed != expected:
+                        self._restore_integrity_failure(
+                            entries, match, quarantined_name,
+                            dest_parent_fd, dest_base, dest_fd, observed,
+                            qdir_fd, _pre_cleanup_hook,
+                            _pre_cleanup_unlink_hook,
+                            _pre_availability_hook)
+                    method = "renameat2"
+                finally:
+                    if dest_fd is not None:
+                        os.close(dest_fd)
+            else:
+                try:
+                    _copy_fd_verified(src_fd, dest_parent_fd, dest_base,
+                                      expected)
+                except FileExistsError as exc:
+                    raise ValueError(
+                        f"restore refused for {quarantined_name!r}: "
+                        f"destination already exists ({dest}); source "
+                        f"and destination preserved") from exc
+                except ValueError as exc:
+                    raise ValueError(
+                        f"restore refused for {quarantined_name!r}: "
+                        f"copied destination failed verification "
+                        f"({exc}); source preserved") from exc
+                os.unlink(quarantined_name, dir_fd=qdir_fd)
+                method = "fd-copy"
+            for e in entries:
+                if e["quarantined_name"] == quarantined_name:
+                    e["status"] = "restored"
+                    e["restored_at"] = datetime.now(
+                        timezone.utc).isoformat()
+                    e["method"] = method
+            self.manifest_file.write_text(
+                "\n".join(json.dumps(e) for e in entries) + "\n")
+            return {"restored_to": str(dest), "sha256": expected,
+                    "method": method}
+        finally:
+            if src_fd is not None:
+                os.close(src_fd)
+            if dest_parent_fd is not None:
+                os.close(dest_parent_fd)
+            os.close(qdir_fd)
+
+    def _check_original_available(self, qdir_fd, quarantined_name,
+                                  expected_sha256):
+        """Whether the original quarantined object is ACTUALLY
+        present at its recorded quarantine name (round 2.10 REV4,
+        acceptance criterion 2). Returns (available, digest):
+        available is True ONLY when the name still resolves to a
+        regular file whose SHA-256 — read from the opened
+        descriptor — equals expected_sha256. Pathname existence
+        alone is never enough: present but digest-different means
+        available is False (the digest is still returned, so the
+        caller can record what is actually there)."""
+        try:
+            fd = os.open(quarantined_name,
+                         os.O_RDONLY | os.O_NOFOLLOW, dir_fd=qdir_fd)
+        except OSError:
+            return False, None
+        try:
+            st = os.fstat(fd)
+            if not statmod.S_ISREG(st.st_mode):
+                return False, None
+            digest = sha256_of_fd(fd)
+            if digest == expected_sha256:
+                return True, digest
+            return False, digest
+        except OSError:
+            return False, None
+        finally:
+            os.close(fd)
+
+    def _restore_integrity_failure(self, entries, match,
+                                   quarantined_name, dest_parent_fd,
+                                   dest_base, dest_fd, observed_sha256,
+                                   qdir_fd, _pre_cleanup_hook=None,
+                                   _pre_cleanup_unlink_hook=None,
+                                   _pre_availability_hook=None,
+                                   verification_reason=None):
+        """Recovery for a failed post-move verification (round 2.10
+        REV4). The moved object did not match the manifest digest
+        (or, when dest_fd is None, could not be opened for
+        verification at all). The manifest entry is NEVER left as
+        "quarantined" after this failure: it becomes
+        "restore_integrity_failed", a status restore() never
+        auto-restores — operator inspection is required.
+
+        Preservation is DESCRIPTOR-BOUND: the observed bytes are
+        copied from the HELD dest_fd (retained from verification)
+        into a new O_EXCL holding file in the quarantine dir, and
+        the holding file is verified against the observed digest
+        before preserved_as is set (acceptance criterion 1). The
+        holding name is never overwritten (O_EXCL + counter
+        retry). If preservation fails, preserved_as stays null with
+        the reason, and observed_sha256 is still recorded — evidence
+        is never silently discarded.
+
+        Cleanup of the destination entry is decided by an identity
+        re-check against the held dest_fd: a match unlinks it, a
+        mismatch leaves it in place for the operator. The
+        check-to-unlink pair is NOT atomic (same acknowledged
+        residual as the quarantine unlink): a swap inside it can
+        still remove the substitute, and that is documented, not
+        disguised. The preserved evidence is unaffected by any
+        cleanup outcome, because it was copied from the held fd
+        before cleanup.
+
+        Always raises ValueError (the restore is refused)."""
+        expected = match["sha256"]
+        preserved_as = None
+        preservation_reason = None
+        if dest_fd is not None and observed_sha256 is not None:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            counter = 0
+            while True:
+                holding = (
+                    f"integrity-failed_{quarantined_name}_{stamp}"
+                    if counter == 0 else
+                    f"integrity-failed_{quarantined_name}_{stamp}_"
+                    f"{counter}")
+                try:
+                    _copy_fd_verified(dest_fd, qdir_fd, holding,
+                                      observed_sha256)
+                    preserved_as = holding
+                    break
+                except FileExistsError:
+                    counter += 1
+                except (ValueError, OSError) as exc:
+                    preservation_reason = (
+                        f"preservation failed ({exc}); observed digest "
+                        f"retained")
+                    break
+        elif verification_reason is not None:
+            preservation_reason = verification_reason
+        if _pre_availability_hook is not None:
+            _pre_availability_hook()
+        original_available, original_sha256 = (
+            self._check_original_available(qdir_fd, quarantined_name,
+                                           expected))
+        if _pre_cleanup_hook is not None:
+            _pre_cleanup_hook()
+        if dest_fd is not None:
+            st = os.fstat(dest_fd)
+            matched, _nlink = _identity_matches(
+                dest_parent_fd, dest_base, st.st_dev, st.st_ino)
+            if matched:
+                if _pre_cleanup_unlink_hook is not None:
+                    _pre_cleanup_unlink_hook()
+                try:
+                    os.unlink(dest_base, dir_fd=dest_parent_fd)
+                    dest_cleanup = "removed"
+                except OSError as exc:
+                    dest_cleanup = f"failed: {exc}"
+            else:
+                dest_cleanup = ("skipped: basename changed after "
+                                "verification; entry left in place")
+        else:
+            dest_cleanup = ("skipped: destination could not be opened "
+                            "for verification; entry left in place")
         for e in entries:
             if e["quarantined_name"] == quarantined_name:
-                e["status"] = "restored"
-                e["restored_at"] = datetime.now(timezone.utc).isoformat()
-        self.manifest_file.write_text("\n".join(json.dumps(e) for e in entries) + "\n")
-        return {"restored_to": str(dest), "sha256": match["sha256"]}
+                e["status"] = "restore_integrity_failed"
+                e["restore_integrity_failed_at"] = datetime.now(
+                    timezone.utc).isoformat()
+                e["expected_sha256"] = expected
+                e["observed_sha256"] = observed_sha256
+                e["preserved_as"] = preserved_as
+                if preservation_reason is not None:
+                    e["preservation_failure"] = preservation_reason
+                e["original_available"] = original_available
+                e["original_sha256"] = original_sha256
+                e["dest_cleanup"] = dest_cleanup
+        self.manifest_file.write_text(
+            "\n".join(json.dumps(e) for e in entries) + "\n")
+        raise ValueError(
+            f"restore refused for {quarantined_name!r}: restored "
+            f"object failed post-move verification "
+            f"(expected {expected}, observed {observed_sha256}); "
+            f"recorded as restore_integrity_failed, source and "
+            f"destination preserved for operator inspection")
 
     def quarantine_manifest(self):
         return self._manifest_read()

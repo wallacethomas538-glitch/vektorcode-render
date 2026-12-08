@@ -67,7 +67,8 @@ from vektor_cloud.egress import EgressBlocked, guard_url
 from vektor_cloud.receipts import ReceiptLog, redact
 from vektor_cloud.sandbox import Sandbox
 from vektor_cloud.vektorbot_antivirus import (
-    Antivirus, has_multiple_hard_links, open_verified, sha256_of_fd)
+    Antivirus, QuarantinePartialError, has_multiple_hard_links,
+    open_verified, sha256_of_fd)
 from vektor_cloud.vektorbot_fangs import VEKTOR_ALLOWLIST, FangsRunner
 from vektor_cloud.vektorbot_http import PinnedHTTPS
 
@@ -246,16 +247,25 @@ def _try_quarantine_staged(av, staged_path, reasons, expected_sha256,
                          engine):
     """Quarantine a staged file after a scan hit (round 2.9).
 
-    Returns (entry, None) on success. On refusal — the staged file
-    changed after the scan — discards the staged copy and returns
-    (None, inconclusive_result): the download is not verified, so it
-    is not stored, executed, or labeled infected.
+    Returns (entry, None) on success. On a partial quarantine
+    (round 2.10: the verified copy is retained but the staged
+    original could not be unlinked) returns (entry, None) as well:
+    the verified bytes ARE quarantined, and the entry carries
+    status "quarantine_partial" so the caller can tell it apart.
+    The staged copy is left in place — the partial contract is
+    that the original path is not unlinked — and it is overwritten
+    on the next staged scan of the same name. On refusal — the
+    staged file changed after the scan — discards the staged copy
+    and returns (None, inconclusive_result): the download is not
+    verified, so it is not stored, executed, or labeled infected.
     """
     try:
         # Pass the digest of the object actually scanned, so
         # quarantine refuses the move if the staged file was swapped
         # after the scan.
         entry = av.quarantine(staged_path, reasons, expected_sha256)
+    except QuarantinePartialError as exc:
+        return exc.entry, None
     except (ValueError, OSError):
         try:
             staged_path.unlink()
@@ -699,7 +709,7 @@ class BotContext:
         self._need_backend("filesystem_read")
         p = self._guard_fs_path(path, "read_file")
         try:
-            fd, _st = open_verified(p)
+            fd, _st, parent_fd = open_verified(p)
         except (ValueError, OSError) as e:
             self._deny(f"read_file:{path}",
                        f"verified open failed ({e}); no bot reads its contents")
@@ -708,6 +718,7 @@ class BotContext:
             text = fh.read()
         finally:
             fh.close()
+            os.close(parent_fd)
         return sanitize_output(text, max_chars)
 
     def read_source(self, path, max_chars=1_000_000):
@@ -718,7 +729,7 @@ class BotContext:
         self._need_backend("filesystem_read")
         p = self._guard_fs_path(path, "read_source")
         try:
-            fd, _st = open_verified(p)
+            fd, _st, parent_fd = open_verified(p)
         except (ValueError, OSError) as e:
             self._deny(f"read_source:{path}",
                        f"verified open failed ({e}); no bot reads its contents")
@@ -727,6 +738,7 @@ class BotContext:
             text = fh.read()
         finally:
             fh.close()
+            os.close(parent_fd)
         return text[:max_chars]
 
     def hash_file(self, path):
@@ -736,7 +748,7 @@ class BotContext:
         self._need_backend("filesystem_read")
         p = self._guard_fs_path(path, "hash_file")
         try:
-            fd, _st = open_verified(p)
+            fd, _st, parent_fd = open_verified(p)
         except (ValueError, OSError) as e:
             self._deny(f"hash_file:{path}",
                        f"verified open failed ({e}); no bot reads its contents")
@@ -744,6 +756,7 @@ class BotContext:
             return sha256_of_fd(fd)
         finally:
             os.close(fd)
+            os.close(parent_fd)
 
     def walk_files(self, root, cap=5000):
         """List files under root (names only — contents still go
@@ -876,9 +889,10 @@ def work_antivirus(ctx, task, params):
                 "staged": True,
                 "note": report.get("reason"),
                 "findings": [], "quarantined": [],
-                "quarantine_refused": []}
+                "quarantine_refused": [], "quarantine_partial": []}
     quarantined = []
     quarantine_refused = []
+    quarantine_partial = []
     if params.get("quarantine") and ctx.approved:
         for f in findings:
             try:
@@ -888,6 +902,13 @@ def work_antivirus(ctx, task, params):
                 quarantined.append(av.quarantine(f["path"],
                                                  f.get("reasons", []),
                                                  f.get("sha256")))
+            except QuarantinePartialError as exc:
+                # Round 2.10: the verified copy is retained but the
+                # original could not be unlinked — a distinct
+                # outcome, neither a full quarantine nor a refusal.
+                quarantine_partial.append(
+                    {"path": f["path"], "reason": str(exc),
+                     "entry": exc.entry})
             except (ValueError, OSError) as exc:
                 # Round 2.9: the file changed between scan and
                 # quarantine — refuse that file, keep going, and say
@@ -904,12 +925,15 @@ def work_antivirus(ctx, task, params):
                        + (f"; {len(quarantined)} quarantined" if quarantined
                           else "; nothing quarantined (report-only)")
                        + (f"; {len(quarantine_refused)} quarantine refused"
-                          if quarantine_refused else ""),
+                          if quarantine_refused else "")
+                       + (f"; {len(quarantine_partial)} quarantine partial"
+                          if quarantine_partial else ""),
             "target": target, "engine": report.get("engine"),
             "staged": report.get("staged", False),
             "note": report.get("reason"),
             "findings": findings[:40], "quarantined": quarantined,
-            "quarantine_refused": quarantine_refused}
+            "quarantine_refused": quarantine_refused,
+            "quarantine_partial": quarantine_partial}
 
 
 def work_aegis(ctx, task, params):

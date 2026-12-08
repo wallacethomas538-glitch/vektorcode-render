@@ -298,11 +298,12 @@ def test_stage_memfd_parent_fd_not_inheritable_but_child_can_read(
     intended child still reads the exact bytes through pass_fds."""
     good = tmp_path / "clean.exe"
     good.write_bytes(b"clean exe")
-    fd, _st = open_verified(good)
+    fd, _st, parent_fd = open_verified(good)
     try:
         rec = _stage_memfd(good, fd)
     finally:
         os.close(fd)
+        os.close(parent_fd)
     mfd = rec["fd"]
     try:
         assert os.get_inheritable(mfd) is False

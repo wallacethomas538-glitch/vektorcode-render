@@ -345,7 +345,7 @@ class ClamAVEngine:
         try:
             for i, orig in enumerate(files):
                 try:
-                    fd, _st = open_verified(orig)
+                    fd, _st, _parent_fd = open_verified(orig)
                 except (ValueError, OSError):
                     continue  # fail closed: never stage unverified bytes
                 try:
@@ -382,6 +382,7 @@ class ClamAVEngine:
                                 staging_init_error = exc
                 finally:
                     os.close(fd)
+                    os.close(_parent_fd)
                 if rec is None:
                     continue
                 staged_records[rec["argv_path"]] = rec
