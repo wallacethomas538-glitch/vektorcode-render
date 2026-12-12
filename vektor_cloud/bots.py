@@ -2249,7 +2249,8 @@ def _stage(task, bot, params, route, gate):
               "fingerprint": _fingerprint(task, bot.id, params),
               "route": route, "gate": gate, "created": now,
               "expires": now + STAGED_TTL_SECONDS,
-              "approved": False, "approver": None, "used": False}
+              "approved": False, "approver": None, "used": False,
+              "denied": False, "denied_by": None}
     with _STAGED_LOCK:
         _STAGED[staged_id] = record
     return record
@@ -2267,6 +2268,81 @@ def list_staged():
                  "approved": r["approved"], "approver": r["approver"],
                  "used": r["used"], "expired": now > r["expires"]}
                 for r in _STAGED.values()]
+
+
+def list_staged_detailed():
+    """Pending staged dispatches for the Approval Window: the exact
+    task (secret-redacted, never truncated), redacted params, and the
+    full binding detail Wallace approves against. Used/denied/expired
+    records are excluded — they can no longer run."""
+    now = time.time()
+    with _STAGED_LOCK:
+        records = [dict(r) for r in _STAGED.values()]
+    pending = []
+    for r in records:
+        if r["used"] or r.get("denied") or now > r["expires"]:
+            continue
+        route = r.get("route") or {}
+        pending.append({
+            "kind": "bot", "id": r["id"], "bot": r["bot"],
+            "task": redact(r["task"]),
+            "params": _redact_detail(r.get("params") or {}),
+            "fingerprint": r["fingerprint"],
+            "staged_by": "VektùrCode dispatch (%s route)"
+                         % (route.get("method") or "chat"),
+            "created": r["created"], "expires": r["expires"],
+            "expires_in_s": max(0, int(r["expires"] - now)),
+            "approved": r["approved"], "approver": r["approver"]})
+    pending.sort(key=lambda item: item["created"])
+    return pending
+
+
+def deny_staged(staged_id, approver, *, receipt_sink=None):
+    """Deny one staged dispatch so it can never run. Same identity
+    rule as approve_staged: `approver` comes from the authenticated
+    session, never client fields. The record is kept, marked
+    denied+used, so a later approve is refused as already used."""
+    sink = receipt_sink or _default_receipt_sink
+
+    def _receipt(action, detail, sensitive=False, appr=False):
+        return sink(action, _redact_detail(detail), sensitive, appr)
+
+    if not approver or not isinstance(approver, str):
+        rid = _receipt("bot_approval_refused",
+                       {"staged_id": staged_id,
+                        "reason": "approver identity is required",
+                        "approver": approver}, sensitive=True)
+        return {"status": "refused", "ok": False, "http_status": 401,
+                "reason": "approver identity is required",
+                "receipts": [rid], "executed": False}
+    with _STAGED_LOCK:
+        record = _STAGED.get(staged_id)
+        if record is None:
+            reason, status = "unknown staged_id", 404
+        elif record["used"]:
+            reason, status = "staged approval already used (single-use)", 409
+        elif time.time() > record["expires"]:
+            reason, status = "staged approval expired (10 minutes)", 410
+        else:
+            record["denied"] = True
+            record["denied_by"] = approver
+            record["used"] = True
+            reason, status = None, 200
+            bot_id, fingerprint = record["bot"], record["fingerprint"]
+    if reason is not None:
+        rid = _receipt("bot_approval_refused",
+                       {"staged_id": staged_id, "reason": reason,
+                        "approver": approver}, sensitive=True)
+        return {"status": "refused", "ok": False, "http_status": status,
+                "reason": reason, "receipts": [rid], "executed": False}
+    rid = _receipt("bot_denied",
+                   {"staged_id": staged_id, "bot": bot_id,
+                    "fingerprint": fingerprint, "approver": approver},
+                   sensitive=True)
+    return {"status": "denied", "ok": True, "http_status": 200,
+            "staged_id": staged_id, "bot": bot_id,
+            "fingerprint": fingerprint, "receipts": [rid],
+            "executed": False}
 
 
 def _risk_num(bot):

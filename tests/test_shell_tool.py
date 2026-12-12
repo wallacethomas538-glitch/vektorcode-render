@@ -61,14 +61,16 @@ class ShellToolTest(unittest.TestCase):
     def _call(self, name, args):
         return app.Handler._run_tool_call(self.stub, name, args, self.sid)
 
-    def _stage_and_approve(self, command):
+    def _stage_and_approve(self, command, **approve_kw):
         res, _ = self._call("run_shell", {"command": command})
         self.assertTrue(res.get("approval_required"), res)
         approval_id = res["approval_id"]
         status, body = _http(self.port, "POST", "/api/shell/approve",
-                             {"approval_id": approval_id})
+                             {"approval_id": approval_id, **approve_kw})
         self.assertEqual(status, 200, body)
         self.assertTrue(body["ok"])
+        self.assertTrue(body["executed"], body)
+        self.last_approve_body = body
         return approval_id
 
     def test_disabled_when_tool_off(self):
@@ -87,38 +89,44 @@ class ShellToolTest(unittest.TestCase):
             (app.VEKTOR_STATE / "sandbox" / "staged-marker.txt").exists())
 
     def test_execute_after_approval(self):
+        # Approval executes LIVE, server-side (2026-12-12): Wallace's
+        # tap runs the exact staged command; no model re-issue needed.
         approval_id = self._stage_and_approve(
             "echo hello-shell > out.txt")
-        res, _ = self._call("run_shell", {"command": "echo hello-shell > out.txt",
-                                          "approval_id": approval_id})
-        self.assertTrue(res["ok"], res)
-        self.assertEqual(res["returncode"], 0)
         self.assertEqual(
             (app.VEKTOR_STATE / "sandbox" / "out.txt").read_text().strip(),
             "hello-shell")
+        # A model re-issue after approval is a replay: refused.
+        res, _ = self._call("run_shell", {"command": "echo hello-shell > out.txt",
+                                          "approval_id": approval_id})
+        self.assertFalse(res["ok"])
+        self.assertIn("already used", res["error"])
 
     def test_approval_is_single_use(self):
         approval_id = self._stage_and_approve("echo once")
         args = {"command": "echo once", "approval_id": approval_id}
         res, _ = self._call("run_shell", args)
-        self.assertTrue(res["ok"], res)
-        res, _ = self._call("run_shell", args)
         self.assertFalse(res["ok"])
         self.assertIn("already used", res["error"])
+        status, body = _http(self.port, "POST", "/api/shell/approve",
+                             {"approval_id": approval_id})
+        self.assertEqual(status, 409, body)
 
     def test_concurrent_calls_execute_exactly_once(self):
-        # F4: 8 threads race the same approval. Exactly one runs the
-        # command; the other 7 are refused as already used, and the
-        # command's effect happens exactly once.
-        approval_id = self._stage_and_approve("echo raced >> raced.txt")
-        args = {"command": "echo raced >> raced.txt",
-                "approval_id": approval_id}
+        # F4: 8 threads race the same approval tap. Exactly one runs
+        # the command; the other 7 are refused as already used, and
+        # the command's effect happens exactly once.
+        res, _ = self._call("run_shell",
+                            {"command": "echo raced >> raced.txt"})
+        approval_id = res["approval_id"]
         results = []
         errors = []
 
         def worker():
             try:
-                results.append(self._call("run_shell", args)[0])
+                results.append(_http(self.port, "POST",
+                                     "/api/shell/approve",
+                                     {"approval_id": approval_id}))
             except Exception as exc:  # pragma: no cover - safety net
                 errors.append(exc)
 
@@ -129,12 +137,10 @@ class ShellToolTest(unittest.TestCase):
             t.join(timeout=30)
         self.assertEqual(errors, [])
         self.assertEqual(len(results), 8)
-        succeeded = [r for r in results if r.get("ok")]
+        succeeded = [b for status, b in results if status == 200]
         self.assertEqual(len(succeeded), 1, results)
-        refused = [r for r in results if not r.get("ok")]
-        self.assertEqual(len(refused), 7)
-        for r in refused:
-            self.assertIn("already used", r.get("error", ""))
+        refused = [b for status, b in results if status == 409]
+        self.assertEqual(len(refused), 7, results)
         text = (app.VEKTOR_STATE / "sandbox" / "raced.txt").read_text()
         self.assertEqual(text.strip().splitlines(), ["raced"])
 
@@ -187,7 +193,7 @@ class ShellToolTest(unittest.TestCase):
         # A denied approval can no longer be approved or executed.
         status, _ = _http(self.port, "POST", "/api/shell/approve",
                           {"approval_id": approval_id})
-        self.assertEqual(status, 404)
+        self.assertEqual(status, 409)
         res, _ = self._call("run_shell", {"command": "echo denied",
                                           "approval_id": approval_id})
         self.assertFalse(res["ok"])
@@ -225,11 +231,8 @@ class ShellToolTest(unittest.TestCase):
                 # would otherwise refuse the later vars.
                 self.sid = f"test-session-{name}"
                 cmd = f'echo "X${{{name}}}X"'
-                approval_id = self._stage_and_approve(cmd)
-                res, _ = self._call(
-                    "run_shell",
-                    {"command": cmd, "approval_id": approval_id})
-                self.assertTrue(res["ok"], res)
+                self._stage_and_approve(cmd)
+                res = self.last_approve_body
                 self.assertNotIn(sentinel, res["stdout"],
                                  f"{name} leaked into child env")
                 self.assertIn("XX", res["stdout"])
@@ -256,34 +259,24 @@ class ShellToolTest(unittest.TestCase):
             self.assertEqual(env.get("PATH"), "/custom/bin")
 
     def test_output_capped(self):
-        approval_id = self._stage_and_approve(
-            "python3 -c \"print('x'*10000)\"")
-        res, _ = self._call(
-            "run_shell",
-            {"command": "python3 -c \"print('x'*10000)\"",
-             "approval_id": approval_id})
-        self.assertTrue(res["ok"], res)
-        self.assertLessEqual(len(res["stdout"]), 4000)
+        self._stage_and_approve("python3 -c \"print('x'*10000)\"")
+        self.assertLessEqual(len(self.last_approve_body["stdout"]), 4000)
 
     def test_timeout(self):
-        approval_id = self._stage_and_approve("sleep 3")
-        res, _ = self._call("run_shell", {"command": "sleep 3",
-                                          "approval_id": approval_id,
-                                          "timeout": 1})
+        self._stage_and_approve("sleep 3", timeout=1)
+        res = self.last_approve_body
         self.assertTrue(res["timed_out"], res)
         self.assertEqual(res["returncode"], -1)
 
     def test_session_cap(self):
         for _ in range(app.SHELL_CALL_CAP_PER_SESSION):
-            approval_id = self._stage_and_approve("true")
-            res, _ = self._call("run_shell", {"command": "true",
-                                              "approval_id": approval_id})
-            self.assertTrue(res["ok"], res)
-        approval_id = self._stage_and_approve("true")
-        res, _ = self._call("run_shell", {"command": "true",
-                                          "approval_id": approval_id})
-        self.assertFalse(res["ok"])
-        self.assertIn("cap reached", res["error"])
+            self._stage_and_approve("true")
+        res, _ = self._call("run_shell", {"command": "true"})
+        approval_id = res["approval_id"]
+        status, body = _http(self.port, "POST", "/api/shell/approve",
+                             {"approval_id": approval_id})
+        self.assertEqual(status, 429, body)
+        self.assertIn("cap reached", body["error"])
 
     def test_kill_switch_refuses(self):
         os.environ["VEKTOR_KILL_SWITCH"] = "1"
