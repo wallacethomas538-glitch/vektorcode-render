@@ -703,86 +703,197 @@ function addToolResults(toolsUsed) {
     flow.scrollTop = flow.scrollHeight;
 }
 
-/* ---------- pending shell approvals (Wallace's Approve/Deny tap) ---------- */
+/* ---------- Approval Window (Wallace, 2026-12-12) ---------- */
 
-// The backend stages shell commands and waits for Wallace's tap. These
-// cards are that tap: Approve sends POST /api/shell/approve, then tells
-// the agent to run the staged command; Deny drops it for good. Command
-// text is model output — always escaped, buttons wired by listener,
-// never by string-built handlers.
+// A separate window that opens on its own when anything stages — a
+// shell command or a bot dispatch. It shows the exact staged action
+// word-for-word, who staged it, the fingerprint, and a live expiry
+// countdown. Nothing runs until Wallace taps Approve in this window;
+// approval executes live on the server and the real output comes
+// back in the response. Deny kills the staged action for good. The
+// audit section lists the server receipts (staged / approved /
+// denied / executed + approver + time). All text is escaped / set via
+// textContent — staged commands are model output, never markup.
 
-async function loadApprovals() {
-    const panel = $('approvals-panel');
-    if (!panel) return;
-    const res = await api('/api/shell/approvals');
-    if (!res || !Array.isArray(res.approvals)) { panel.innerHTML = ''; return; }
-    const pending = res.approvals.filter((a) => !a.used);
-    panel.innerHTML = '';
-    for (const ap of pending) {
+let approvalPending = [];
+let approvalSeenIds = new Set();
+let approvalPollStarted = false;
+
+function openApprovalWindow() {
+    const win = $('approval-window');
+    if (win) win.style.display = 'flex';
+    loadApprovalReceipts();
+}
+
+function closeApprovalWindow() {
+    const win = $('approval-window');
+    if (win) win.style.display = 'none';
+}
+
+function approvalCountdown(expires) {
+    const left = Math.max(0, Math.round((expires || 0) - Date.now() / 1000));
+    const mins = Math.floor(left / 60);
+    const secs = left % 60;
+    return mins + ':' + String(secs).padStart(2, '0');
+}
+
+function renderApprovalWindow() {
+    const list = $('approval-list');
+    const badge = $('approval-badge');
+    if (badge) {
+        badge.textContent = approvalPending.length
+            ? 'Approvals (' + approvalPending.length + ')'
+            : 'Approvals';
+        badge.classList.toggle('has-pending', approvalPending.length > 0);
+    }
+    if (!list) return;
+    list.innerHTML = '';
+    if (!approvalPending.length) {
+        const empty = document.createElement('p');
+        empty.className = 'muted';
+        empty.textContent = 'Nothing staged. When VektùrCode wants to run a command or a bot action, it appears here for your tap — nothing runs without it.';
+        list.appendChild(empty);
+        return;
+    }
+    for (const item of approvalPending) {
         const card = document.createElement('div');
         card.className = 'approval-card';
-        const mins = Math.max(0, Math.round((ap.expires_in_s || 0) / 60));
         const title = document.createElement('div');
         title.className = 'approval-title';
-        title.textContent = ap.approved ? 'Approved — waiting to run' : 'Approval needed — VektorCode wants to run:';
-        const cmd = document.createElement('pre');
-        cmd.className = 'approval-command';
-        cmd.textContent = ap.command || '';
+        title.textContent = item.kind === 'shell'
+            ? 'Approval needed — shell command:'
+            : 'Approval needed — bot action (' + (item.bot || 'bot') + '):';
+        const detail = document.createElement('pre');
+        detail.className = 'approval-command';
+        detail.textContent = item.kind === 'shell'
+            ? (item.command || '')
+            : (item.task || '') + (item.params && Object.keys(item.params).length
+                ? '\nparams: ' + JSON.stringify(item.params) : '');
         const meta = document.createElement('div');
         meta.className = 'approval-meta';
-        meta.textContent = `Expires in about ${mins} min · single use · runs in the sandbox`;
+        const stagedAt = item.created
+            ? new Date(item.created * 1000).toLocaleTimeString() : '—';
+        meta.textContent = 'Staged by ' + (item.staged_by || 'VektùrCode')
+            + ' at ' + stagedAt
+            + ' · fingerprint ' + String(item.fingerprint || '').slice(0, 16) + '…'
+            + ' · single use · ';
+        const countdown = document.createElement('span');
+        countdown.className = 'approval-countdown';
+        countdown.dataset.expires = item.expires || 0;
+        countdown.textContent = 'expires in ' + approvalCountdown(item.expires);
+        meta.appendChild(countdown);
+        const actions = document.createElement('div');
+        actions.className = 'approval-actions';
+        const approveBtn = document.createElement('button');
+        approveBtn.className = 'approval-approve';
+        approveBtn.textContent = 'Approve — run it';
+        const denyBtn = document.createElement('button');
+        denyBtn.className = 'approval-deny';
+        denyBtn.textContent = 'Deny';
+        approveBtn.addEventListener('click',
+            () => decideApproval(item, true, approveBtn, denyBtn));
+        denyBtn.addEventListener('click',
+            () => decideApproval(item, false, approveBtn, denyBtn));
+        actions.appendChild(approveBtn);
+        actions.appendChild(denyBtn);
         card.appendChild(title);
-        card.appendChild(cmd);
+        card.appendChild(detail);
         card.appendChild(meta);
-        if (!ap.approved) {
-            const actions = document.createElement('div');
-            actions.className = 'approval-actions';
-            const approveBtn = document.createElement('button');
-            approveBtn.className = 'approval-approve';
-            approveBtn.textContent = 'Approve — run it';
-            approveBtn.addEventListener('click', () => approveShell(ap.approval_id, approveBtn, denyBtn));
-            const denyBtn = document.createElement('button');
-            denyBtn.className = 'approval-deny';
-            denyBtn.textContent = 'Deny';
-            denyBtn.addEventListener('click', () => denyShell(ap.approval_id, approveBtn, denyBtn));
-            actions.appendChild(approveBtn);
-            actions.appendChild(denyBtn);
-            card.appendChild(actions);
+        card.appendChild(actions);
+        list.appendChild(card);
+    }
+}
+
+async function decideApproval(item, approve, approveBtn, denyBtn) {
+    approveBtn.disabled = true;
+    denyBtn.disabled = true;
+    const path = item.kind === 'shell'
+        ? (approve ? '/api/shell/approve' : '/api/shell/deny')
+        : (approve ? '/api/bots/approve' : '/api/bots/deny');
+    const payload = item.kind === 'shell'
+        ? { approval_id: item.id } : { staged_id: item.id };
+    const res = await api(path, payload, 'POST');
+    if (res && res.ok) {
+        if (approve && item.kind === 'shell') {
+            const out = (res.stdout || '').trim();
+            toast('Approved and executed live (exit ' + res.returncode + ')'
+                + (out ? ': ' + out.slice(0, 120) : '.'));
+            addMessage('system', 'Approval Window: command approved by you and executed live.\n$ '
+                + (res.command || '') + '\nexit ' + res.returncode
+                + (res.stdout ? '\n' + res.stdout : '')
+                + (res.stderr ? '\n[stderr] ' + res.stderr : ''));
+        } else if (approve) {
+            toast('Approved and executed live.');
+            addMessage('system', 'Approval Window: bot action approved by you and executed live ('
+                + (res.bot || item.bot || 'bot') + ', status '
+                + ((res.result && res.result.status) || res.status || 'done') + ').');
+        } else {
+            toast('Denied — that action will not run.');
         }
-        panel.appendChild(card);
-    }
-    // Keep the newest approval in view on small screens: when a new card
-    // arrives, scroll the panel to the bottom so its Approve button shows.
-    if (pending.length > (loadApprovals._lastCount || 0)) {
-        panel.scrollTop = panel.scrollHeight;
-    }
-    loadApprovals._lastCount = pending.length;
-}
-
-async function approveShell(approvalId, approveBtn, denyBtn) {
-    approveBtn.disabled = true;
-    denyBtn.disabled = true;
-    const res = await api('/api/shell/approve', { approval_id: approvalId }, 'POST');
-    if (res && res.ok) {
-        toast('Approved — telling VektorCode to run it.');
-        await loadApprovals();
-        await sendChat(`Approved. Run the staged command now with approval_id ${approvalId}.`, false);
     } else {
-        toast('Approve failed: ' + ((res && res.error) || 'unknown error'));
-        await loadApprovals();
-    }
-}
-
-async function denyShell(approvalId, approveBtn, denyBtn) {
-    approveBtn.disabled = true;
-    denyBtn.disabled = true;
-    const res = await api('/api/shell/deny', { approval_id: approvalId }, 'POST');
-    if (res && res.ok) {
-        toast('Denied — that command will not run.');
-    } else {
-        toast('Deny failed: ' + ((res && res.error) || 'unknown error'));
+        toast((approve ? 'Approve' : 'Deny') + ' failed: '
+            + ((res && (res.error || res.reason)) || 'unknown error'));
     }
     await loadApprovals();
+    await loadApprovalReceipts();
+}
+
+async function loadApprovalReceipts() {
+    const box = $('approval-receipts');
+    if (!box) return;
+    let raw;
+    try { raw = await apiRaw('/api/approvals/receipts'); }
+    catch (_) { return; }
+    if (raw.status !== 200 || !raw.data || !Array.isArray(raw.data.receipts)) return;
+    box.innerHTML = '';
+    if (!raw.data.receipts.length) {
+        const empty = document.createElement('p');
+        empty.className = 'muted';
+        empty.textContent = 'No approval receipts yet.';
+        box.appendChild(empty);
+        return;
+    }
+    for (const row of raw.data.receipts) {
+        const line = document.createElement('div');
+        line.className = 'approval-receipt';
+        const detail = row.detail || {};
+        const when = row.created
+            ? new Date(row.created * 1000).toLocaleString() : '';
+        const what = detail.command || detail.task || detail.bot || '';
+        line.textContent = when + ' · ' + row.action
+            + (detail.approver ? ' · approver ' + detail.approver : '')
+            + (what ? ' · ' + String(what).slice(0, 140) : '');
+        box.appendChild(line);
+    }
+}
+
+async function loadApprovals() {
+    let raw;
+    try { raw = await apiRaw('/api/approvals/pending'); }
+    catch (_) { return; }
+    if (raw.status !== 200 || !raw.data || !Array.isArray(raw.data.pending)) {
+        approvalPending = [];
+        renderApprovalWindow();
+        return;
+    }
+    approvalPending = raw.data.pending;
+    const fresh = approvalPending.filter((item) => !approvalSeenIds.has(item.id));
+    for (const item of approvalPending) approvalSeenIds.add(item.id);
+    renderApprovalWindow();
+    // The window opens on its own the moment something new stages.
+    if (fresh.length) openApprovalWindow();
+}
+
+function startApprovalPolling() {
+    if (approvalPollStarted) return;
+    approvalPollStarted = true;
+    setInterval(loadApprovals, 3000);
+    setInterval(() => {
+        document.querySelectorAll('.approval-countdown').forEach((el) => {
+            el.textContent = 'expires in '
+                + approvalCountdown(Number(el.dataset.expires || 0));
+        });
+    }, 1000);
 }
 
 function errorTextFor(status, serverError) {
@@ -1460,6 +1571,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
 async function init() {
     initVoice();
+    startApprovalPolling();
     await refreshState();
     await updateStatus();
     // Unauthenticated minimal state ({auth} only): the login screen is

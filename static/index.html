@@ -141,6 +141,7 @@
                     <span class="agent-status">Master Architect // <span id="agent-status-model">Active</span></span>
                 </div>
                 <div class="header-actions">
+                    <button id="approval-badge" onclick="openApprovalWindow()" class="btn-icon approval-badge" title="Approval Window — staged actions awaiting your tap" aria-label="Open Approval Window">Approvals</button>
                     <label class="voice-toggle" title="Read agent replies aloud (Web Speech, output only)">
                         <input type="checkbox" id="speak-toggle"> Voice
                     </label>
@@ -282,6 +283,24 @@
             <button onclick="toggleCommandView()" class="btn-close" aria-label="Close command view"><i class="fas fa-times"></i></button>
         </div>
         <div id="command-slot" class="command-slot"></div>
+    </div>
+
+    <!-- APPROVAL WINDOW: separate window that opens on its own when a
+         shell command or bot action stages. Nothing runs until
+         Wallace taps Approve here; approval executes live. -->
+    <div id="approval-window" class="modal-overlay approval-overlay" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="approval-title">
+        <div class="modal-window approval-window">
+            <div class="modal-header">
+                <h2 id="approval-title">Approval Window</h2>
+                <button onclick="closeApprovalWindow()" class="btn-close" aria-label="Close Approval Window"><i class="fas fa-times"></i></button>
+            </div>
+            <div class="modal-body">
+                <p class="muted">Staged actions waiting on your tap. Approve runs the exact action live on the server; Deny kills it. Closing this window does not approve anything.</p>
+                <div id="approval-list" class="approval-list" aria-live="polite"></div>
+                <h3 class="approval-audit-title">Audit — approval receipts</h3>
+                <div id="approval-receipts" class="approval-receipts"></div>
+            </div>
+        </div>
     </div>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>

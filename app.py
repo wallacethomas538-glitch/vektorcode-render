@@ -355,10 +355,11 @@ WEB_TOOL_SCHEMAS = [
 # cwd inside the sandbox work dir and a scrubbed environment (no key
 # material — see vektor_cloud/sandbox.py). NOTHING runs without a
 # per-command approval from Wallace: the first call only STAGES the
-# command and returns an approval_id; the command runs only after
-# Wallace approves that exact command via POST /api/shell/approve,
-# and only when the model re-issues the call with the matching
-# approval_id. Approval is single-use and expires after 10 minutes.
+# command and returns an approval_id; the command runs only when
+# Wallace approves that exact command in the Approval Window
+# (POST /api/shell/approve), which consumes the approval and
+# executes live, server-side. Approval is single-use and expires
+# after 10 minutes.
 # Honest limit: Sandbox.run is not a chroot — the jail covers cwd and
 # the file helpers, but a shell command can name absolute paths
 # outside the work dir. The approval gate (Wallace sees the exact
@@ -370,8 +371,9 @@ SHELL_TOOL_SCHEMA = {"type": "function", "function": {
                     "keys/secrets). Requires Wallace's approval: the "
                     "first call only STAGES the command and returns an "
                     "approval_id — nothing runs until he approves that "
-                    "exact command, then call again with approval_id. "
-                    "Approval is single-use and expires after 10 minutes."),
+                    "exact command in his Approval Window, which runs "
+                    "it live. Approval is single-use and expires after "
+                    "10 minutes."),
     "parameters": {"type": "object", "properties": {
         "command": {"type": "string",
                     "description": "Shell command to run, 1-2000 characters"},
@@ -480,6 +482,9 @@ def _consume_shell_approval(approval_id: str, command: str,
         if ap is None:
             return ("Unknown approval_id; stage the command again "
                     "without approval_id")
+        if ap["command"] != command or ap["session_id"] != (sid or ""):
+            return ("approval_id does not match this exact "
+                    "command/session")
         if ap["used"]:
             return ("Approval already used (single-use); stage the "
                     "command again")
@@ -489,9 +494,6 @@ def _consume_shell_approval(approval_id: str, command: str,
         if not ap["approved"]:
             return ("Command not yet approved by Wallace; approve via "
                     "POST /api/shell/approve, then call again")
-        if ap["command"] != command or ap["session_id"] != (sid or ""):
-            return ("approval_id does not match this exact "
-                    "command/session")
         count = _SHELL_CALL_COUNTS.get(sid or "", 0)
         if count >= SHELL_CALL_CAP_PER_SESSION:
             return ("Shell call cap reached for this session "
@@ -499,6 +501,42 @@ def _consume_shell_approval(approval_id: str, command: str,
         ap["used"] = True
         _SHELL_CALL_COUNTS[sid or ""] = count + 1
         return None
+
+
+def _shell_fingerprint(command: str, session_id: str) -> str:
+    """sha256 binding the exact staged command + session. Any
+    alteration of the staged record changes the fingerprint."""
+    canonical = json.dumps(
+        {"command": command, "session_id": session_id or ""},
+        sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _shell_pending_items(now=None):
+    """Pending staged shell commands for the Approval Window, with
+    the exact command and binding detail Wallace approves against."""
+    now = time.time() if now is None else now
+    with _SHELL_APPROVALS_LOCK:
+        items = [(aid, dict(ap)) for aid, ap in _SHELL_APPROVALS.items()]
+    pending = []
+    for aid, ap in items:
+        if ap["used"] or now > ap["expires"]:
+            continue
+        pending.append({
+            "kind": "shell", "id": aid, "approval_id": aid,
+            "command": ap["command"], "session_id": ap["session_id"],
+            "fingerprint": ap.get("fingerprint") or _shell_fingerprint(
+                ap["command"], ap["session_id"]),
+            "staged_by": ap.get("staged_by")
+                         or "model run_shell · session %s"
+                            % (ap["session_id"] or "(none)"),
+            "created": ap.get("created"),
+            "expires": ap["expires"],
+            "expires_in_s": max(0, int(ap["expires"] - now)),
+            "approved": ap["approved"],
+            "approver": ap.get("approver")})
+    pending.sort(key=lambda item: item["created"] or 0)
+    return pending
 # A model can emit tool_calls for any name, so write-capable names are
 # refused before any network call. Substrings, uppercased. The Composio
 # meta-tools are exempt: they are the sanctioned discovery path when
@@ -1300,11 +1338,14 @@ class Handler(BaseHTTPRequestHandler):
 
         Flow: model calls with {command} -> the command is STAGED
         (nothing runs) and an approval_id is returned. Wallace approves
-        that exact command via POST /api/shell/approve. The model then
-        re-issues the call with {command, approval_id} and it runs once
-        inside the sandbox (cwd jailed, env scrubbed, timeout + output
-        caps). Approvals are single-use, expire after 10 minutes, and
-        are bound to the exact command string and session. Every stage
+        that exact command in the Approval Window; POST
+        /api/shell/approve consumes the approval and executes live,
+        server-side, inside the sandbox (cwd jailed, env scrubbed,
+        timeout + output caps). A model re-issue with {command,
+        approval_id} before approval is refused as not yet approved;
+        after approval it is refused as already used. Approvals are
+        single-use, expire after 10 minutes, and are bound to the
+        exact command string and session by fingerprint. Every stage
         is receipted. Requires the "shell" tool enabled in Settings and
         an authenticated session when a tool password is set.
         """
@@ -1332,21 +1373,32 @@ class Handler(BaseHTTPRequestHandler):
         approval_id = args.get("approval_id", "")
         if not isinstance(approval_id, str) or not approval_id:
             approval_id = str(uuid.uuid4())
+            now = time.time()
+            fingerprint = _shell_fingerprint(command, sid or "")
             with _SHELL_APPROVALS_LOCK:
                 _SHELL_APPROVALS[approval_id] = {
                     "command": command, "session_id": sid or "",
-                    "expires": time.time() + SHELL_APPROVAL_TTL_SECONDS,
-                    "approved": False, "used": False}
+                    "created": now,
+                    "expires": now + SHELL_APPROVAL_TTL_SECONDS,
+                    "approved": False, "used": False,
+                    "fingerprint": fingerprint,
+                    "staged_by": "model run_shell · session %s"
+                                 % (sid or "(none)"),
+                    "approver": None}
             receipt("shell_staged",
                     {"approval_id": approval_id,
-                     "command": command[:500]}, True)
+                     "command": command[:500],
+                     "fingerprint": fingerprint}, True)
             return ({"ok": False, "approval_required": True,
+                     "status": "staged_for_approval",
                      "approval_id": approval_id, "command": command,
-                     "note": ("This command is staged, NOT run. Ask "
-                              "Wallace to approve it (POST "
-                              "/api/shell/approve with this approval_id), "
-                              "then call run_shell again with the same "
-                              "command and approval_id.")}, "run_shell")
+                     "fingerprint": fingerprint,
+                     "note": ("This command is STAGED, NOT run, and NOT "
+                              "approved. It appears in Wallace's Approval "
+                              "Window; only his Approve tap there runs "
+                              "it (live, server-side). Do not claim it "
+                              "was approved or executed unless a receipt "
+                              "says so.")}, "run_shell")
         # F4: validate + consume atomically; the lock is released
         # before the subprocess runs, so concurrent calls cannot both
         # execute on one approval.
@@ -2257,18 +2309,36 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"skills": discover_skills(ROOT, VEKTOR_STATE)}); return
         if self.path == "/api/shell/approvals":
             if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
-            now = time.time()
-            # F4: snapshot under the lock so a concurrent consume
-            # cannot mutate the dict mid-iteration.
-            with _SHELL_APPROVALS_LOCK:
-                items = list(_SHELL_APPROVALS.items())
-            pending = [{"approval_id": aid, "command": ap["command"],
-                        "session_id": ap["session_id"],
-                        "approved": ap["approved"], "used": ap["used"],
-                        "expires_in_s": max(0, int(ap["expires"] - now))}
-                       for aid, ap in items
-                       if not ap["used"] and now <= ap["expires"]]
-            self.send_json({"approvals": pending}); return
+            self.send_json({"approvals": _shell_pending_items()}); return
+        if self.path == "/api/approvals/pending":
+            # Unified Approval Window feed: every staged shell command
+            # and bot dispatch awaiting Wallace's tap, exact detail +
+            # fingerprint + countdown. Authenticated only.
+            if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            pending = (_shell_pending_items()
+                       + bot_system.list_staged_detailed())
+            pending.sort(key=lambda item: item.get("created") or 0)
+            self.send_json({"ok": True, "pending": pending,
+                            "count": len(pending)}); return
+        if self.path == "/api/approvals/receipts":
+            # Approval audit trail: staged/approved/denied/expired/
+            # executed receipts with approver identity + timestamps.
+            if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            actions = {"shell_staged", "shell_approved", "shell_denied",
+                       "shell_executed", "shell_refused",
+                       "bot_dispatch_staged", "bot_approved",
+                       "bot_denied", "bot_approval_refused",
+                       "bot_dispatch"}
+            rows = [r for r in store().list_receipts(200)
+                    if r.get("action") in actions][:50]
+            for row in rows:
+                detail = row.get("detail")
+                if isinstance(detail, str):
+                    try:
+                        row["detail"] = json.loads(detail)
+                    except ValueError:
+                        row["detail"] = {"value": detail}
+            self.send_json({"ok": True, "receipts": rows}); return
         if self.path == "/api/voice/status":
             try:
                 from voice_agent.config import VoiceConfig
@@ -2402,6 +2472,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
             result = bot_system.approve_staged(
                 staged_id, approver, store=store(), receipt_sink=receipt)
+            self.send_json(result, result.get("http_status", 200)); return
+        if path == "/api/bots/deny":
+            # Deny one staged bot dispatch so it can never run.
+            # Authenticated session only; denier identity from the
+            # session, never the request body.
+            if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            staged_id = data.get("staged_id", "")
+            if not isinstance(staged_id, str) or not staged_id:
+                self.send_json({"ok": False, "error": "staged_id is required", "retryable": False}, 400); return
+            approver = _approver_identity(self)
+            if approver is None:
+                self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            result = bot_system.deny_staged(
+                staged_id, approver, receipt_sink=receipt)
             self.send_json(result, result.get("http_status", 200)); return
         if path == "/api/voice/token":
             self.voice_token(data); return
@@ -2570,16 +2654,35 @@ class Handler(BaseHTTPRequestHandler):
             receipt("skill_saved", {"path":str(target),"title":heading}, True, True)
             self.send_json({"ok":True,"path":str(target),"slug":slug,"loadable":True}); return
         if path == "/api/shell/approve":
-            # Approve one staged shell command (single-use, 10-minute
-            # expiry). The model must then re-issue run_shell with the
-            # same command + approval_id for it to execute.
+            # Approve AND execute one staged shell command, live and
+            # server-side (Wallace, 2026-12-12: approvals must be real,
+            # not model-narrated). The old flow only set a flag and
+            # waited for the model to re-issue run_shell — approval
+            # depended on the model, which is exactly what felt faked.
+            # Now Wallace's authenticated tap consumes the single-use
+            # approval atomically and runs the exact staged command in
+            # the sandbox; output + receipts return in this response.
+            # The approver identity comes from the session only; any
+            # client-supplied "approved"/"approver" field is ignored.
             if not require_auth(self): self.send_json({"ok":False,"error":"Authentication required"}, 401); return
+            if self.setting("kill_switch", False):
+                self.send_json({"ok":False,"error":"Kill switch is active"}, 423); return
             approval_id = data.get("approval_id", "")
             if not isinstance(approval_id, str) or not approval_id:
                 self.send_json({"ok":False,"error":"approval_id is required"}, 400); return
-            # F4: the approve write goes through the same lock as the
-            # consume step, so an approval cannot be approved and
-            # consumed in a torn state.
+            approver = _approver_identity(self)
+            if approver is None:
+                self.send_json({"ok":False,"error":"Authentication required"}, 401); return
+            gate = aegis_gate("execute_shell", risk=4)
+            if not gate.get("allowed"):
+                receipt("shell_refused",
+                        {"approval_id": approval_id,
+                         "mode": gate.get("mode"), "approver": approver},
+                        True)
+                self.send_json({"ok":False,"error":"Aegis gate refused shell execution: " + str(gate.get("mode"))}, 403); return
+            # F4: validate + consume atomically under the same lock as
+            # every other approval transition; the lock is released
+            # before the subprocess runs.
             with _SHELL_APPROVALS_LOCK:
                 ap = _SHELL_APPROVALS.get(approval_id)
                 if ap is None:
@@ -2588,9 +2691,50 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok":False,"error":"Approval already used"}, 409); return
                 if time.time() > ap["expires"]:
                     self.send_json({"ok":False,"error":"Approval expired"}, 410); return
+                fingerprint = ap.get("fingerprint") or _shell_fingerprint(
+                    ap["command"], ap["session_id"])
+                if _shell_fingerprint(ap["command"],
+                                      ap["session_id"]) != fingerprint:
+                    self.send_json({"ok":False,"error":"Action fingerprint mismatch — staged command was altered"}, 409); return
+                sid = ap["session_id"]
+                count = _SHELL_CALL_COUNTS.get(sid, 0)
+                if count >= SHELL_CALL_CAP_PER_SESSION:
+                    self.send_json({"ok":False,"error":"Shell call cap reached for this session (5 executed commands)"}, 429); return
                 ap["approved"] = True
-            receipt("shell_approved", {"approval_id": approval_id, "command": ap["command"][:500]}, True, True)
-            self.send_json({"ok":True, "approval_id": approval_id, "command": ap["command"]}); return
+                ap["approver"] = approver
+                ap["approved_at"] = time.time()
+                ap["used"] = True
+                _SHELL_CALL_COUNTS[sid] = count + 1
+                command = ap["command"]
+            receipt("shell_approved",
+                    {"approval_id": approval_id,
+                     "command": command[:500],
+                     "fingerprint": fingerprint,
+                     "approver": approver}, True, True)
+            try:
+                timeout_s = int(data.get("timeout", SANDBOX_TIMEOUT))
+            except (TypeError, ValueError):
+                timeout_s = SANDBOX_TIMEOUT
+            timeout_s = max(1, min(120, timeout_s))
+            sandbox = Sandbox(str(self._shell_workdir()))
+            result = sandbox.run(["/bin/sh", "-c", command],
+                                 timeout=timeout_s)
+            receipt("shell_executed",
+                    {"approval_id": approval_id,
+                     "command": command[:500],
+                     "fingerprint": fingerprint,
+                     "approver": approver,
+                     "returncode": result["returncode"],
+                     "timed_out": result["timed_out"]}, True, True)
+            self.send_json({"ok":True, "executed": True,
+                            "approval_id": approval_id,
+                            "command": command,
+                            "fingerprint": fingerprint,
+                            "approver": approver,
+                            "returncode": result["returncode"],
+                            "stdout": result["stdout"],
+                            "stderr": result["stderr"],
+                            "timed_out": result["timed_out"]}); return
         if path == "/api/shell/deny":
             # Deny one staged shell command: drop it so it can never run.
             # Same gate as approve — authenticated caller only, checked
@@ -2599,6 +2743,9 @@ class Handler(BaseHTTPRequestHandler):
             approval_id = data.get("approval_id", "")
             if not isinstance(approval_id, str) or not approval_id:
                 self.send_json({"ok":False,"error":"approval_id is required"}, 400); return
+            approver = _approver_identity(self)
+            if approver is None:
+                self.send_json({"ok":False,"error":"Authentication required"}, 401); return
             with _SHELL_APPROVALS_LOCK:
                 ap = _SHELL_APPROVALS.get(approval_id)
                 if ap is None:
@@ -2607,9 +2754,23 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok":False,"error":"Approval already used"}, 409); return
                 if time.time() > ap["expires"]:
                     self.send_json({"ok":False,"error":"Approval expired"}, 410); return
-                del _SHELL_APPROVALS[approval_id]
-            receipt("shell_denied", {"approval_id": approval_id, "command": ap["command"][:500]}, True, False)
-            self.send_json({"ok":True, "approval_id": approval_id, "command": ap["command"]}); return
+                # Keep the record, marked denied+used: a later approve
+                # or model re-issue is refused as already used, and the
+                # audit trail keeps the binding.
+                ap["denied"] = True
+                ap["denied_by"] = approver
+                ap["used"] = True
+                command = ap["command"]
+                fingerprint = ap.get("fingerprint")
+            receipt("shell_denied",
+                    {"approval_id": approval_id,
+                     "command": command[:500],
+                     "fingerprint": fingerprint,
+                     "approver": approver}, True, False)
+            self.send_json({"ok":True, "executed": False,
+                            "approval_id": approval_id,
+                            "command": command,
+                            "approver": approver}); return
         if path == "/api/login":
             expected = os.environ.get("VEKTORCODE_TOOL_PASSWORD")
             if not expected and os.environ.get("RENDER"):
