@@ -45,6 +45,11 @@
                 <select id="active-model-name" onchange="changeModelName(this.value)" aria-label="Free model within provider">
                     <!-- Free models for the active provider, loaded via JS -->
                 </select>
+                <label for="active-persona" class="visually-hidden">JoJoes persona</label>
+                <select id="active-persona" aria-label="JoJoes persona">
+                    <option value="">No persona (VektùrCode)</option>
+                    <!-- Personas loaded via JS from /api/personas -->
+                </select>
             </div>
 
             <div class="section-label" id="skills-label">SKILLS / TOOLS</div>

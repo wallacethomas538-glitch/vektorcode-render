@@ -90,6 +90,7 @@ function renderModels() {
     ).join('');
     renderModelNameSelect($('active-model-name'));
     renderModelNameSelect($('mobile-model'));
+    loadPersonas();
     const mp = $('mobile-provider');
     if (mp) {
         mp.innerHTML = select.innerHTML;
@@ -100,6 +101,23 @@ function renderModels() {
     const modelName = state.active_model_name || active.model || '';
     $('agent-status-model').textContent = modelLabel + (modelName ? ' · ' + modelName : '');
     $('settings-model').textContent = modelLabel + (modelName ? ' (' + modelName + ')' : '');
+}
+
+async function loadPersonas() {
+    const select = $('active-persona');
+    if (!select || select.dataset.loaded) return;
+    try {
+        const res = await fetch('/api/personas');
+        const data = await res.json();
+        if (!data.ok || !Array.isArray(data.personas)) return;
+        const current = select.value;
+        select.innerHTML = '<option value="">No persona (VektùrCode)</option>' +
+            data.personas.map((p) =>
+                `<option value="${esc(p.name)}">${esc(p.name)} — ${esc(p.role)}</option>`
+            ).join('');
+        select.value = current;
+        select.dataset.loaded = '1';
+    } catch (_) { /* persona picker stays at default; chat still works */ }
 }
 
 function renderModelNameSelect(select) {
@@ -848,6 +866,8 @@ async function sendChat(text, isRetry) {
     };
     const modelName = $('active-model-name') && $('active-model-name').value;
     if (modelName) payload.model_name = modelName;
+    const persona = $('active-persona') && $('active-persona').value;
+    if (persona) payload.persona = persona;
     if (sessionId) payload.session_id = sessionId;
 
     let res;

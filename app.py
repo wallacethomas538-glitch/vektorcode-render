@@ -9,6 +9,7 @@ from urllib.error import HTTPError, URLError
 from pathlib import Path
 
 from vektor_cloud import bots as bot_system
+from vektor_cloud import personas as persona_system
 from vektor_cloud import composio_mcp, mcp_client
 from vektor_cloud.aegis import aegis_gate
 from vektor_cloud.sandbox import DEFAULT_TIMEOUT as SANDBOX_TIMEOUT, Sandbox
@@ -1647,6 +1648,22 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(messages, list) or not messages or any(not isinstance(x, dict) for x in messages):
             self.send_json({"ok": False, "error": "messages must be a non-empty list", "retryable": False}, 400); return
 
+        # Optional JoJoes persona: validated against the registry up
+        # front. A persona only sets system-prompt text — it grants no
+        # approval and changes no dispatch classification. Unknown
+        # persona is a clean 400; nothing executes.
+        persona_prompt = None
+        persona_name = data.get("persona")
+        if persona_name is not None and str(persona_name).strip():
+            if not isinstance(persona_name, str):
+                self.send_json({"ok": False, "error": "persona must be a string", "retryable": False}, 400); return
+            try:
+                persona_prompt = persona_system.build_agent_system_prompt(persona_name)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc), "retryable": False}, 400); return
+            except FileNotFoundError:
+                self.send_json({"ok": False, "error": "Persona registry unavailable", "retryable": False}, 500); return
+
         selected = resolve_model_id(self, data.get("model"))
         entry = next((x for x in PROVIDERS if x[0] == selected), PROVIDERS[0])
         pid, provider, key_env, endpoint, model = entry
@@ -1717,6 +1734,10 @@ class Handler(BaseHTTPRequestHandler):
                               "no lists unless he asks for one.")
         llm_messages = [{"role": "system", "content": system_prompt}] + [
             {"role": m["role"], "content": m["content"]} for m in history]
+        if persona_prompt:
+            # Persona rides as a second system message (same pattern as
+            # skills): identity/memory prompt stays primary.
+            llm_messages.insert(1, {"role": "system", "content": persona_prompt})
 
         # --- Skill invocation: /skill <slug> loads an installed skill ---
         # Also accepts an explicit "skill" field in the chat payload.
@@ -2145,6 +2166,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(mcp_status(server=server, force=force)); return
         if self.path == "/api/bots":
             self.send_json(bot_system.roster()); return
+        if self.path == "/api/personas":
+            try:
+                self.send_json(persona_system.roster())
+            except FileNotFoundError:
+                self.send_json({"ok": False, "error": "Persona registry unavailable"}, 500)
+            return
         if self.path == "/api/bots/staged":
             # Pending staged bot dispatches awaiting approval.
             # Authenticated only — staged tasks are operational data.
