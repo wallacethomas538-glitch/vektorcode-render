@@ -224,14 +224,24 @@ def test_capbset_drop_genuine_failure_fails_closed(monkeypatch):
             return 0
     # genuine failure (EPERM) on defined cap 21 (CAP_SYS_ADMIN)
     monkeypatch.setattr(launcher, "_libc", lambda: FakeLibc(21, _errno.EPERM))
-    assert launcher._drop_capabilities() is False
+    assert launcher._drop_capabilities(40) is False
     # EINVAL on a defined cap is also genuine
     monkeypatch.setattr(launcher, "_libc", lambda: FakeLibc(21, _errno.EINVAL))
-    assert launcher._drop_capabilities() is False
-    # EINVAL beyond last cap (loop goes to 40; kernels define <=40)
+    assert launcher._drop_capabilities(40) is False
+    # Range is exactly last_cap+1: cap 40 never attempted if last=39
     monkeypatch.setattr(launcher, "_libc", lambda: FakeLibc(40, _errno.EINVAL))
-    try:
-        last = int(open("/proc/sys/kernel/cap_last_cap").read())
-    except Exception:
-        last = 40
-    assert launcher._drop_capabilities() is (40 > last)
+    assert launcher._drop_capabilities(39) is True
+    assert launcher._drop_capabilities(40) is False
+    assert launcher._drop_capabilities(None) is False
+
+
+def test_post_chroot_command_executes_cap_drop(jail):
+    """Regression: cap_last_cap pre-chroot; real jail command must exec
+    (not exit 126 from missing /proc) and print marker."""
+    root, _outside = jail
+    box = Sandbox(str(root))
+    res = box.run(["/bin/sh", "-c", "echo POST_CHROOT_OK; ls /proc 2>&1 | head -1"], timeout=15)
+    if res.get("containment_refused"):
+        pytest.skip("containment unavailable on this host")
+    assert res["returncode"] == 0, res
+    assert "POST_CHROOT_OK" in res["stdout"]

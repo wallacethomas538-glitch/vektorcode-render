@@ -503,30 +503,32 @@ def _request_terminate(signum, frame):
     _terminate_requested = True
 
 
-def _drop_capabilities():
-    """Clear all capability sets in the command child (Big Chat P1 F2).
-
-    Bounding set dropped cap-by-cap, ambient cleared, no_new_privs set,
-    then capset zeroes effective/permitted/inheritable. Returns True
-    only if every step succeeds; caller fails closed otherwise, so a
-    jailed command can never regain mount access via CAP_SYS_ADMIN.
-    """
-    libc = _libc()
-    if libc.prctl(_PR_CAP_AMBIENT, _PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0:
-        return False
+def _read_cap_last_cap():
+    """Read+validate cap_last_cap BEFORE chroot (/proc absent in jail)."""
     try:
         with open("/proc/sys/kernel/cap_last_cap") as fh:
             last_cap = int(fh.read().strip())
     except (OSError, ValueError):
-        return False  # cannot tell unavailable caps from real failures
-    for cap in range(41):
+        return None
+    return last_cap if 0 <= last_cap <= 255 else None
+
+
+def _drop_capabilities(last_cap):
+    """Clear all capability sets in command child (Big Chat P1 F2).
+
+    last_cap obtained pre-chroot and passed in; post-chroot /proc is
+    not mounted. Every defined cap range(last_cap+1) must drop;
+    any failure returns False, caller fails closed, never exec.
+    """
+    if not isinstance(last_cap, int) or not 0 <= last_cap <= 255:
+        return False
+    libc = _libc()
+    if libc.prctl(_PR_CAP_AMBIENT, _PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0:
+        return False
+    for cap in range(last_cap + 1):
         ctypes.set_errno(0)
         if libc.prctl(_PR_CAPBSET_DROP, cap, 0, 0, 0) != 0:
-            # EINVAL is expected only for caps this kernel does not
-            # define (cap > cap_last_cap). Any failure dropping a
-            # defined cap is genuine: fail closed, never exec.
-            if not (cap > last_cap and ctypes.get_errno() == errno.EINVAL):
-                return False
+            return False
     if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
         return False
     machine = os.uname().machine
@@ -575,6 +577,10 @@ def main(argv):
             "sandbox supervisor unavailable: cannot set child "
             "subreaper; command not run\n")
         return 2
+    last_cap = _read_cap_last_cap() if jail_root else None
+    if jail_root and last_cap is None:
+        sys.stderr.write(_JAIL_MARKER + "cap_last_cap unavailable\n")
+        return JAIL_FAILED_EXIT
     if jail_root:
         # Fail closed: a jail that cannot be established means the
         # command does not run at all.
@@ -593,7 +599,7 @@ def main(argv):
             os.setsid()
         except OSError:
             pass
-        if jail_root and not _drop_capabilities():
+        if jail_root and not _drop_capabilities(last_cap):
             os._exit(126)  # fail closed: never exec with mount caps
         try:
             os.execvp(cmd[0], cmd)
