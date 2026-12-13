@@ -136,7 +136,11 @@ def _mount(source, target, fstype, flags, data):
 
 
 def _mountinfo_entries():
-    """(mountpoint, options-set) from /proc/self/mountinfo, or None."""
+    """(mount_id, mountpoint, options-set) from mountinfo, or None.
+
+    Mountpoints are as the kernel reports them: inside a chroot they
+    carry the host prefix and will NOT match local paths, so callers
+    must track mounts by ID, not by path string."""
     try:
         with open("/proc/self/mountinfo") as fh:
             lines = fh.readlines()
@@ -148,7 +152,8 @@ def _mountinfo_entries():
         if len(fields) < 6:
             continue
         mountpoint = fields[4].replace("\\040", " ")
-        entries.append((mountpoint, set(fields[5].split(","))))
+        entries.append((fields[0], mountpoint,
+                        set(fields[5].split(","))))
     return entries
 
 
@@ -158,12 +163,22 @@ def _verify_readonly(target):
     if entries is None:
         return False
     prefix = target.rstrip("/") + "/"
-    relevant = [(mp, opts) for mp, opts in entries
+    relevant = [(mp, opts) for _id, mp, opts in entries
                 if mp == target or mp.startswith(prefix)]
     if not any(mp == target for mp, _ in relevant):
         return False
     return all("ro" in opts and "rw" not in opts
                for _mp, opts in relevant)
+
+
+def _verify_readonly_ids(mount_ids):
+    """True only if every mount ID exists in mountinfo and is ro."""
+    entries = _mountinfo_entries()
+    if entries is None or not mount_ids:
+        return False
+    by_id = {mid: opts for mid, _mp, opts in entries}
+    return all(mid in by_id and "ro" in by_id[mid]
+               and "rw" not in by_id[mid] for mid in mount_ids)
 
 
 def _bind_readonly(source, target):
@@ -173,29 +188,39 @@ def _bind_readonly(source, target):
     MS_BIND|MS_REC|MS_REMOUNT|MS_RDONLY is required. Verified against
     mountinfo (recursive submounts included). Returns None on success
     or a failure string; caller fails closed."""
+    before = _mountinfo_entries()
+    if before is None:
+        return "mountinfo unavailable for %s" % source
+    before_ids = {mid for mid, _mp, _opts in before}
     ret, err = _mount(source, target, None, _MS_BIND | _MS_REC, None)
     if ret != 0:
         return "bind %s failed: errno %d" % (source, err)
     # MS_REC on a remount does NOT recursively remount submounts
-    # (mount(2): MS_REC applies to recursive bind creation). Enumerate
-    # the target and every descendant mount from mountinfo and remount
-    # EACH one read-only; then verify all are ro. Any failure (or an
-    # unreadable mount table) fails closed.
-    entries = _mountinfo_entries()
-    if entries is None:
+    # (mount(2): MS_REC applies to recursive bind creation). The new
+    # mounts created by the recursive bind (target + every nested
+    # submount) are identified by mount ID diff — mountinfo paths
+    # carry a host prefix inside a chroot and cannot be matched
+    # against local paths. Remount EACH new mount read-only via its
+    # local path (target + relative suffix), then verify by ID.
+    # Any failure (or unreadable mount table) fails closed.
+    after = _mountinfo_entries()
+    if after is None:
         return "mountinfo unavailable for %s" % source
-    prefix = target.rstrip("/") + "/"
-    targets = sorted({mp for mp, _opts in entries
-                      if mp == target or mp.startswith(prefix)},
-                     key=lambda mp: mp.count("/"))
-    if target not in targets:
+    added = [(mid, mp) for mid, mp, _opts in after
+             if mid not in before_ids]
+    if not added:
         return "bind target missing from mountinfo for %s" % source
-    for mp in targets:
-        ret, err = _mount(None, mp, None,
+    added.sort(key=lambda item: len(item[1]))
+    root_mp = added[0][1]
+    for mid, mp in added:
+        rel = mp[len(root_mp):] if mp.startswith(root_mp) else ""
+        local = target.rstrip("/") + rel
+        ret, err = _mount(None, local, None,
                           _MS_BIND | _MS_REMOUNT | _MS_RDONLY, None)
         if ret != 0:
-            return "remount ro %s (%s) failed: errno %d" % (source, mp, err)
-    if not _verify_readonly(target):
+            return "remount ro %s (%s) failed: errno %d" % (
+                source, local, err)
+    if not _verify_readonly_ids([mid for mid, _mp in added]):
         return "read-only verify failed for %s" % source
     return None
 

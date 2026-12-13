@@ -256,10 +256,13 @@ def test_bind_readonly_remounts_and_verifies(monkeypatch):
     calls = []
     monkeypatch.setattr(launcher, "_mount",
                         lambda *a: calls.append(a) or (0, 0))
+    snapshots = iter([[],
+                      [("10", "/host/jail/usr", {"rw"}),
+                       ("11", "/host/jail/usr/lib", {"rw"})]])
     monkeypatch.setattr(launcher, "_mountinfo_entries",
-                        lambda: [("/jail/usr", {"rw"}),
-                                 ("/jail/usr/lib", {"rw"})])
-    monkeypatch.setattr(launcher, "_verify_readonly", lambda t: True)
+                        lambda: next(snapshots))
+    monkeypatch.setattr(launcher, "_verify_readonly_ids",
+                        lambda ids: ids == ["10", "11"])
     assert launcher._bind_readonly("/usr", "/jail/usr") is None
     # bind + one remount per mount (target AND nested submount):
     # MS_REC remount alone does not recurse into submounts.
@@ -271,10 +274,17 @@ def test_bind_readonly_remounts_and_verifies(monkeypatch):
     # remount failure -> failure string (fail closed)
     monkeypatch.setattr(launcher, "_mount",
                         lambda *a: (0, 0) if a[0] else (-1, 1))
+    snapshots = iter([[], [("10", "/host/jail/usr", {"rw"})]])
+    monkeypatch.setattr(launcher, "_mountinfo_entries",
+                        lambda: next(snapshots))
     assert "remount ro" in launcher._bind_readonly("/usr", "/jail/usr")
     # verify failure -> failure string
     monkeypatch.setattr(launcher, "_mount", lambda *a: (0, 0))
-    monkeypatch.setattr(launcher, "_verify_readonly", lambda t: False)
+    snapshots = iter([[], [("10", "/host/jail/usr", {"rw"})]])
+    monkeypatch.setattr(launcher, "_mountinfo_entries",
+                        lambda: next(snapshots))
+    monkeypatch.setattr(launcher, "_verify_readonly_ids",
+                        lambda ids: False)
     assert "verify failed" in launcher._bind_readonly("/usr", "/jail/usr")
 
 
@@ -332,12 +342,12 @@ def test_verify_readonly_rejects_writable_nested_submount(monkeypatch):
     target itself is ro (fail closed, command never runs)."""
     from vektor_cloud import _sandbox_launcher as launcher
     monkeypatch.setattr(launcher, "_mountinfo_entries",
-                        lambda: [("/jail/usr", {"ro"}),
-                                 ("/jail/usr/lib", {"rw"})])
+                        lambda: [("10", "/jail/usr", {"ro"}),
+                                 ("11", "/jail/usr/lib", {"rw"})])
     assert launcher._verify_readonly("/jail/usr") is False
     monkeypatch.setattr(launcher, "_mountinfo_entries",
-                        lambda: [("/jail/usr", {"ro"}),
-                                 ("/jail/usr/lib", {"ro"})])
+                        lambda: [("10", "/jail/usr", {"ro"}),
+                                 ("11", "/jail/usr/lib", {"ro"})])
     assert launcher._verify_readonly("/jail/usr") is True
     monkeypatch.setattr(launcher, "_mountinfo_entries", lambda: None)
     assert launcher._verify_readonly("/jail/usr") is False
