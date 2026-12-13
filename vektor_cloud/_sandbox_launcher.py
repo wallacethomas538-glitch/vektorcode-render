@@ -237,7 +237,7 @@ def _jail(root):
         if not os.path.isdir(name):
             continue
         target = os.path.join(root, name.lstrip("/"))
-        os.makedirs(os.path.dirname(target), exist_ok=True)
+        os.makedirs(target, exist_ok=True)
         failure = _bind_readonly(name, target)
         if failure is not None:
             return failure

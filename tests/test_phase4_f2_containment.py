@@ -395,11 +395,12 @@ def test_real_jail_nested_submount_readonly(tmp_path):
                          capture_output=True, text=True, timeout=30)
     if res.returncode == 3:
         pytest.skip("containment unavailable: " + res.stdout.strip())
-    # Refusal is also fail-closed acceptable, but must be explicit.
-    if res.returncode == 4:
-        assert "JAIL_REFUSED" in res.stdout
-        assert (fixture / "marker.txt").read_text() == "original"
-        return
+    # Jail refusal here is a FAILURE, not a pass: the nested mount was
+    # created successfully, so the jail must establish and prove RO.
+    if res.returncode == 4 and "errno 1" in res.stdout:
+        pytest.skip("containment unavailable (EPERM remount): "
+                    + res.stdout.strip())
+    assert res.returncode != 4, res.stdout + res.stderr
     assert res.returncode == 0, res.stdout + res.stderr
     assert "PROC_ABSENT" in res.stdout
     assert "TOP_WRITE_BLOCKED" in res.stdout
