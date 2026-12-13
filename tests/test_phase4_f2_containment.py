@@ -240,8 +240,81 @@ def test_post_chroot_command_executes_cap_drop(jail):
     (not exit 126 from missing /proc) and print marker."""
     root, _outside = jail
     box = Sandbox(str(root))
-    res = box.run(["/bin/sh", "-c", "echo POST_CHROOT_OK; ls /proc 2>&1 | head -1"], timeout=15)
+    res = box.run(["/bin/sh", "-c", "echo POST_CHROOT_OK; test ! -e /proc && echo PROC_ABSENT"], timeout=15)
     if res.get("containment_refused"):
         pytest.skip("containment unavailable on this host")
     assert res["returncode"] == 0, res
     assert "POST_CHROOT_OK" in res["stdout"]
+    assert "PROC_ABSENT" in res["stdout"]
+
+
+def test_bind_readonly_remounts_and_verifies(monkeypatch):
+    """Initial bind MS_RDONLY is ignored by Linux: helper must remount
+    MS_BIND|MS_REC|MS_REMOUNT|MS_RDONLY and verify; any failure is
+    returned for fail-closed handling."""
+    from vektor_cloud import _sandbox_launcher as launcher
+    calls = []
+    monkeypatch.setattr(launcher, "_mount",
+                        lambda *a: calls.append(a) or (0, 0))
+    monkeypatch.setattr(launcher, "_verify_readonly", lambda t: True)
+    assert launcher._bind_readonly("/usr", "/jail/usr") is None
+    assert len(calls) == 2
+    assert calls[1][3] == (launcher._MS_BIND | launcher._MS_REC
+                           | launcher._MS_REMOUNT | launcher._MS_RDONLY)
+    # remount failure -> failure string (fail closed)
+    monkeypatch.setattr(launcher, "_mount",
+                        lambda *a: (0, 0) if a[0] else (-1, 1))
+    assert "remount ro" in launcher._bind_readonly("/usr", "/jail/usr")
+    # verify failure -> failure string
+    monkeypatch.setattr(launcher, "_mount", lambda *a: (0, 0))
+    monkeypatch.setattr(launcher, "_verify_readonly", lambda t: False)
+    assert "verify failed" in launcher._bind_readonly("/usr", "/jail/usr")
+
+
+def test_real_jail_system_dir_readonly_fixture(tmp_path):
+    """Real jail, safe fixture: host-backed dir bind-mounted as a
+    system dir must reject writes inside the jail (EROFS), host file
+    unchanged, /proc absent. No actual host system dir is touched."""
+    import subprocess, sys, textwrap
+    fixture = tmp_path / "sysdir"
+    fixture.mkdir()
+    (fixture / "marker.txt").write_text("original")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    jail_root = tmp_path / "jailroot"
+    jail_root.mkdir()
+    script = textwrap.dedent(f"""
+        import os, sys
+        sys.path.insert(0, {os.getcwd()!r})
+        from vektor_cloud import _sandbox_launcher as launcher
+        launcher._JAIL_SYSTEM_DIRS = ({str(fixture)!r},)
+        os.chdir({str(workspace)!r})
+        failure = launcher._jail({str(jail_root)!r})
+        if failure is not None:
+            print("JAIL_UNAVAILABLE:" + failure); sys.exit(3)
+        inside = "/" + {str(fixture).lstrip('/')!r}
+        print("PROC_ABSENT" if not os.path.exists("/proc") else "PROC_PRESENT")
+        try:
+            with open(os.path.join(inside, "probe.txt"), "w") as fh:
+                fh.write("pwned")
+            print("WRITE_SUCCEEDED")
+        except OSError as exc:
+            print("WRITE_BLOCKED errno=%d" % exc.errno)
+        try:
+            with open(os.path.join(inside, "marker.txt"), "a") as fh:
+                fh.write("pwned")
+            print("APPEND_SUCCEEDED")
+        except OSError as exc:
+            print("APPEND_BLOCKED errno=%d" % exc.errno)
+        """)
+    res = subprocess.run([sys.executable, "-c", script],
+                         capture_output=True, text=True, timeout=30)
+    if res.returncode == 3:
+        pytest.skip("containment unavailable: " + res.stdout.strip())
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "PROC_ABSENT" in res.stdout
+    assert "WRITE_BLOCKED" in res.stdout
+    assert "APPEND_BLOCKED" in res.stdout
+    assert "SUCCEEDED" not in res.stdout
+    assert (fixture / "marker.txt").read_text() == "original"
+    assert not (fixture / "probe.txt").exists()

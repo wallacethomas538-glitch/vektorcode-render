@@ -108,6 +108,7 @@ _MS_RDONLY = 1
 _MS_BIND = 4096
 _MS_REC = 16384
 _MS_PRIVATE = 1 << 18
+_MS_REMOUNT = 32
 
 JAIL_ENV = "VEKTORCODE_SANDBOX_JAIL"
 JAIL_FAILED_EXIT = 4
@@ -132,6 +133,57 @@ def _mount(source, target, fstype, flags, data):
         ctypes.c_ulong(flags),
         data.encode() if data is not None else None)
     return ret, ctypes.get_errno()
+
+
+def _mountinfo_entries():
+    """(mountpoint, options-set) from /proc/self/mountinfo, or None."""
+    try:
+        with open("/proc/self/mountinfo") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return None
+    entries = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 6:
+            continue
+        mountpoint = fields[4].replace("\\040", " ")
+        entries.append((mountpoint, set(fields[5].split(","))))
+    return entries
+
+
+def _verify_readonly(target):
+    """True only if mount at target and every submount under it is ro."""
+    entries = _mountinfo_entries()
+    if entries is None:
+        return False
+    prefix = target.rstrip("/") + "/"
+    relevant = [(mp, opts) for mp, opts in entries
+                if mp == target or mp.startswith(prefix)]
+    if not any(mp == target for mp, _ in relevant):
+        return False
+    return all("ro" in opts and "rw" not in opts
+               for _mp, opts in relevant)
+
+
+def _bind_readonly(source, target):
+    """Bind-mount source at target and make it genuinely read-only.
+
+    Linux ignores MS_RDONLY on the initial bind mount; a second
+    MS_BIND|MS_REC|MS_REMOUNT|MS_RDONLY is required. Verified against
+    mountinfo (recursive submounts included). Returns None on success
+    or a failure string; caller fails closed."""
+    ret, err = _mount(source, target, None, _MS_BIND | _MS_REC, None)
+    if ret != 0:
+        return "bind %s failed: errno %d" % (source, err)
+    ret, err = _mount(None, target, None,
+                      _MS_BIND | _MS_REC | _MS_REMOUNT | _MS_RDONLY,
+                      None)
+    if ret != 0:
+        return "remount ro %s failed: errno %d" % (source, err)
+    if not _verify_readonly(target):
+        return "read-only verify failed for %s" % source
+    return None
 
 
 def _jail(root):
@@ -170,10 +222,11 @@ def _jail(root):
     for name in _JAIL_SYSTEM_DIRS:
         if not os.path.isdir(name):
             continue
-        ret, err = _mount(name, os.path.join(root, name.lstrip("/")),
-                          None, _MS_BIND | _MS_REC | _MS_RDONLY, None)
-        if ret != 0:
-            return "bind %s failed: errno %d" % (name, err)
+        target = os.path.join(root, name.lstrip("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        failure = _bind_readonly(name, target)
+        if failure is not None:
+            return failure
     ret, err = _mount("tmpfs", os.path.join(root, "tmp"), "tmpfs", 0,
                       "size=64m,mode=1777")
     if ret != 0:
