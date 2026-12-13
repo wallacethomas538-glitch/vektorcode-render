@@ -14,6 +14,7 @@ from vektor_cloud import composio_mcp, mcp_client
 from vektor_cloud.aegis import aegis_gate
 from vektor_cloud.sandbox import DEFAULT_TIMEOUT as SANDBOX_TIMEOUT, Sandbox
 from vektor_cloud.receipts import redact as _redact_secret_text
+from vektor_cloud import behavior_pack, secretsafe
 from vektor_cloud.skills import (discover_skills, format_skill_for_prompt,
                                  load_skill, load_skill_reference)
 from vektor_cloud.egress import (EgressBlocked, guard_url, load_mcp_hosts,
@@ -361,20 +362,29 @@ WEB_TOOL_SCHEMAS = [
 # (POST /api/shell/approve), which consumes the approval and
 # executes live, server-side. Approval is single-use and expires
 # after 10 minutes.
-# Honest limit: Sandbox.run is not a chroot — the jail covers cwd and
-# the file helpers, but a shell command can name absolute paths
-# outside the work dir. The approval gate (Wallace sees the exact
-# command) is the control for that; do not claim stronger confinement.
+# Honest limit (Phase 4 F2, 2026-12-13): Sandbox.run only executes
+# inside a VERIFIED Linux namespace jail (private mount + network
+# namespace, tmpfs root, chroot, system dirs read-only, workspace at
+# /work, no /proc, no route out). The boundary is proved at runtime by
+# a canary probe, not assumed; if the host cannot establish it (e.g.
+# Render's unprivileged runtime), shell execution is disabled and the
+# approval path returns a sanitized 503. What is NOT provided: the
+# child keeps the server UID (no privilege drop), and there is no
+# seccomp/cgroup; "cannot read host files" rests on chroot + mount
+# namespace, and "no network" on the empty new netns. See
+# vektor_cloud/containment.py and the Phase 4 remediation report.
 SHELL_TOOL_SCHEMA = {"type": "function", "function": {
     "name": "run_shell",
-    "description": ("Run one shell command inside the sandbox work "
-                    "directory (cwd is jailed, environment scrubbed of "
-                    "keys/secrets). Requires Wallace's approval: the "
+    "description": ("Run one shell command inside a verified sandbox "
+                    "jail (private mount+network namespace, workspace "
+                    "only, environment scrubbed of keys/secrets, no "
+                    "network egress). Requires Wallace's approval: the "
                     "first call only STAGES the command and returns an "
                     "approval_id — nothing runs until he approves that "
                     "exact command in his Approval Window, which runs "
                     "it live. Approval is single-use and expires after "
-                    "10 minutes."),
+                    "10 minutes. If the jail cannot be verified, shell "
+                    "execution is disabled."),
     "parameters": {"type": "object", "properties": {
         "command": {"type": "string",
                     "description": "Shell command to run, 1-2000 characters"},
@@ -523,9 +533,10 @@ def _shell_pending_items(now=None):
     for aid, ap in items:
         if ap["used"] or now > ap["expires"]:
             continue
+        echo = _shell_echo(ap["command"])
         pending.append({
             "kind": "shell", "id": aid, "approval_id": aid,
-            "command": ap["command"], "session_id": ap["session_id"],
+            **echo, "session_id": ap["session_id"],
             "fingerprint": ap.get("fingerprint") or _shell_fingerprint(
                 ap["command"], ap["session_id"]),
             "staged_by": ap.get("staged_by")
@@ -919,6 +930,22 @@ def load_db_memories():
         return []
 
 
+def _behavior_pack_section():
+    """F6-A: the runtime behavior rules as one prompt section.
+
+    Loaded from prompt-blocks.md Block A (generated from RULES.md), so
+    the live prompt — not just the docs — carries S1/S2 and the
+    approval / secret / free-tier rules. A broken or stale pack
+    degrades with a visible marker; it never silently pretends the
+    rules loaded.
+    """
+    try:
+        block = behavior_pack.runtime_block()
+    except behavior_pack.BehaviorPackError as exc:
+        block = "# Behavior pack\nNOT LOADED: " + str(exc)[:200]
+    return "# Behavior pack — runtime rules (RULES.md)\n" + block
+
+
 def vektor_system_prompt():
     soul = read_context_file(VEKTOR_ROOT / "SOUL.md")
     # VektorCode's own soul.md ships in the repo root, so it deploys with
@@ -938,6 +965,9 @@ def vektor_system_prompt():
         parts.append(f"# VektorCode identity (soul.md)\n{code_soul}")
     if soul:
         parts.append(f"# Shared identity (SOUL.md)\n{soul}")
+    # Phase 4 F6-A: the behavior-training rules reach the model through
+    # ONE runtime block, assembled by _behavior_pack_section().
+    parts.append(_behavior_pack_section())
     if memories:
         parts.append("# Shared memory\n" + "\n\n".join(memories))
     working = load_instructions()
@@ -1107,22 +1137,36 @@ def _redact_receipt_value(value):
 
 
 def _scrub_command_tokens(text, command):
-    """Remove literal command tokens from a failure message.
+    """Remove literal command tokens from a derived message.
 
-    redact() catches credential SHAPES; a sandbox exception could
-    echo a bare secret value from the command with no shape around
-    it. Any command token (>=8 chars) appearing in the message is
-    replaced, so the failure path cannot leak what the command
-    carried even when it has no recognizable credential shape.
+    Kept as the app-level entry point (Phase 4 F1) but now delegates to
+    the one centralized policy: credential shapes AND every token of
+    the exact command, not just >= 8-char tokens, and applied to
+    success output and exception text alike (see
+    vektor_cloud/secretsafe.py).
     """
-    import re as _re
-    for token in set(_re.split(r"[^A-Za-z0-9_\-+/\.]", command or "")):
-        if len(token) >= 8 and token in text:
-            text = text.replace(token, "[REDACTED]")
-    return text
+    return secretsafe.scrub_derived(text, command)
+
+
+def _shell_echo(command):
+    """Masked command echo + raw-command hash for responses/receipts."""
+    return secretsafe.command_echo(command)
 
 
 def receipt(action, detail, sensitive=False, approved=False):
+    # F1: one policy for every receipt. Shell receipts carry a command
+    # and command-derived text; masking them here means a caller that
+    # forgets cannot persist a bare value. Non-shell detail is
+    # shape-redacted as before (masking arbitrary prose would corrupt
+    # the audit trail without protecting anything).
+    if isinstance(detail, dict) and "command" in detail:
+        raw_command = str(detail.get("command") or "")
+        detail = dict(detail)
+        detail.update(_shell_echo(raw_command))
+        for key in ("stdout", "stderr", "error", "detail"):
+            if isinstance(detail.get(key), str):
+                detail[key] = secretsafe.sanitize_output(
+                    detail[key], raw_command)
     return store().add_receipt(
         action, _redact_receipt_value(detail), sensitive, approved)
 
@@ -1368,6 +1412,22 @@ class Handler(BaseHTTPRequestHandler):
         workdir.mkdir(parents=True, exist_ok=True)
         return workdir
 
+    def _shell_containment_status(self):
+        """F2: verified containment status for the shell jail.
+
+        Shell execution is disabled unless this reports available —
+        an approval gate is not technical containment, so a sandbox
+        that cannot prove its filesystem/network boundary runs
+        nothing. The probe is cached per process (see
+        vektor_cloud/containment.py)."""
+        try:
+            return Sandbox(str(self._shell_workdir())).containment_status()
+        except Exception as exc:  # noqa: BLE001 - fail closed, never raise
+            return {"available": False,
+                    "reason": f"containment check failed: "
+                              f"{type(exc).__name__}: {exc}"[:300],
+                    "backend": None, "checks": {}}
+
     def _run_shell_tool(self, args, sid):
         """run_shell: approval-gated, sandboxed shell execution.
 
@@ -1397,6 +1457,20 @@ class Handler(BaseHTTPRequestHandler):
                      "error": "command must be 1-2000 characters"},
                     "run_shell")
         command = command.strip()
+        containment = self._shell_containment_status()
+        if not containment.get("available"):
+            # F2: a shell that cannot be contained does not run. Refuse
+            # at staging, before an approval_id exists, so Wallace is
+            # never asked to approve an action the jail cannot run.
+            reason = str(containment.get("reason") or "unavailable")
+            receipt("shell_refused",
+                    {"command": command[:500],
+                     "reason": "containment unavailable",
+                     "detail": reason}, True)
+            return ({"ok": False,
+                     "error": "Shell execution is disabled: sandbox "
+                              "containment could not be verified ("
+                              + reason[:200] + ")"}, "run_shell")
         gate = aegis_gate("execute_shell", risk=4)
         if not gate.get("allowed"):
             receipt("shell_refused",
@@ -1426,8 +1500,9 @@ class Handler(BaseHTTPRequestHandler):
                      "fingerprint": fingerprint}, True)
             return ({"ok": False, "approval_required": True,
                      "status": "staged_for_approval",
-                     "approval_id": approval_id, "command": command,
+                     "approval_id": approval_id,
                      "fingerprint": fingerprint,
+                     **_shell_echo(command),
                      "note": ("This command is STAGED, NOT run, and NOT "
                               "approved. It appears in Wallace's Approval "
                               "Window; only his Approve tap there runs "
@@ -1464,14 +1539,35 @@ class Handler(BaseHTTPRequestHandler):
                      "error": failure}, True, True)
             return ({"ok": False, "executed": False,
                      "approval_id": approval_id,
+                     **_shell_echo(command),
                      "error": "Sandbox execution failed: " + failure},
                     "run_shell")
+        if result.get("containment_refused"):
+            # F2: the approval was consumed, then the jail could not be
+            # established. Fail closed with a sanitized audit receipt.
+            failure = secretsafe.sanitize_output(
+                result.get("containment_reason") or "unavailable", command)
+            receipt("shell_failed",
+                    {"approval_id": approval_id,
+                     "command": command[:500],
+                     "session_id": sid or "",
+                     "error": "containment unavailable: " + failure},
+                    True, True)
+            return ({"ok": False, "executed": False,
+                     "approval_id": approval_id,
+                     **_shell_echo(command),
+                     "error": "Sandbox containment unavailable; command "
+                              "not run"}, "run_shell")
         receipt("shell_executed",
                 {"command": command[:500],
                  "returncode": result["returncode"],
                  "timed_out": result["timed_out"]}, True, True)
         return ({"ok": True, "returncode": result["returncode"],
-                 "stdout": result["stdout"], "stderr": result["stderr"],
+                 "stdout": secretsafe.sanitize_output(
+                     result["stdout"], command),
+                 "stderr": secretsafe.sanitize_output(
+                     result["stderr"], command),
+                 **_shell_echo(command),
                  "timed_out": result["timed_out"]}, "run_shell")
 
     def _run_tool_call(self, name, args, sid):
@@ -2772,6 +2868,23 @@ class Handler(BaseHTTPRequestHandler):
                          "mode": gate.get("mode"), "approver": approver},
                         True)
                 self.send_json({"ok":False,"error":"Aegis gate refused shell execution: " + str(gate.get("mode"))}, 403); return
+            containment = self._shell_containment_status()
+            if not containment.get("available"):
+                # F2: no verified boundary, no execution. Refused
+                # BEFORE the single-use approval is consumed, so the
+                # staged record survives to expire unused.
+                reason = str(containment.get("reason") or "unavailable")
+                receipt("shell_refused",
+                        {"approval_id": approval_id,
+                         "reason": "containment unavailable",
+                         "detail": reason,
+                         "approver": approver}, True)
+                self.send_json({"ok": False, "executed": False,
+                                "error": "Shell execution is disabled: "
+                                         "sandbox containment could not be "
+                                         "verified (" + reason[:200] + ")"},
+                               503)
+                return
             # F4: validate + consume atomically under the same lock as
             # every other approval transition; the lock is released
             # before the subprocess runs.
@@ -2829,10 +2942,33 @@ class Handler(BaseHTTPRequestHandler):
                          "error": failure}, True, True)
                 self.send_json({"ok": False, "executed": False,
                                 "approval_id": approval_id,
-                                "command": _redact_secret_text(command),
+                                **_shell_echo(command),
                                 "fingerprint": fingerprint,
                                 "approver": approver,
                                 "error": "Sandbox execution failed: " + failure}, 500); return
+            if result.get("containment_refused"):
+                # F2: the approval was consumed, then the jail failed.
+                # Fail closed with a sanitized audit receipt (no raw
+                # command, no launch detail beyond the reason).
+                failure = secretsafe.sanitize_output(
+                    result.get("containment_reason") or "unavailable",
+                    command)
+                receipt("shell_failed",
+                        {"approval_id": approval_id,
+                         "command": command[:500],
+                         "fingerprint": fingerprint,
+                         "approver": approver,
+                         "returncode": None,
+                         "error": "containment unavailable: " + failure},
+                        True, True)
+                self.send_json({"ok": False, "executed": False,
+                                "approval_id": approval_id,
+                                **_shell_echo(command),
+                                "fingerprint": fingerprint,
+                                "approver": approver,
+                                "error": "Sandbox containment unavailable; "
+                                         "command not run"}, 503)
+                return
             receipt("shell_executed",
                     {"approval_id": approval_id,
                      "command": command[:500],
@@ -2842,12 +2978,14 @@ class Handler(BaseHTTPRequestHandler):
                      "timed_out": result["timed_out"]}, True, True)
             self.send_json({"ok":True, "executed": True,
                             "approval_id": approval_id,
-                            "command": command,
+                            **_shell_echo(command),
                             "fingerprint": fingerprint,
                             "approver": approver,
                             "returncode": result["returncode"],
-                            "stdout": result["stdout"],
-                            "stderr": result["stderr"],
+                            "stdout": secretsafe.sanitize_output(
+                                result["stdout"], command),
+                            "stderr": secretsafe.sanitize_output(
+                                result["stderr"], command),
                             "timed_out": result["timed_out"]}); return
         if path == "/api/shell/deny":
             # Deny one staged shell command: drop it so it can never run.
@@ -2883,7 +3021,7 @@ class Handler(BaseHTTPRequestHandler):
                      "approver": approver}, True, False)
             self.send_json({"ok":True, "executed": False,
                             "approval_id": approval_id,
-                            "command": command,
+                            **_shell_echo(command),
                             "approver": approver}); return
         if path == "/api/login":
             expected = os.environ.get("VEKTORCODE_TOOL_PASSWORD")

@@ -75,7 +75,16 @@ class ResolveContainmentTest(unittest.TestCase):
 
 
 class ShellContainmentGapTest(unittest.TestCase):
-    """The shell child is NOT filesystem-contained (F3 gap)."""
+    """Phase 4 F2: the shell child is now contained, or not run.
+
+    This class used to be a TRIPWIRE asserting the opposite (the child
+    could read ``../outside-marker.txt``). Its own docstring required
+    that the day containment was implemented, the tripwire be replaced
+    with refusal tests — this is that replacement. The canary probe in
+    vektor_cloud/containment.py is what decides availability; these
+    tests assert the observable behaviour on this host, whichever
+    branch applies.
+    """
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -83,20 +92,62 @@ class ShellContainmentGapTest(unittest.TestCase):
         self.root = self.base / "root"
         self.root.mkdir()
         (self.base / "outside-marker.txt").write_text("marker-12345")
+        (self.base / "host-secret.txt").write_text("HOSTSECRET987654321")
         self.box = Sandbox(str(self.root))
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_shell_child_can_read_outside_root(self):
-        # TRIPWIRE (see module docstring): the shell runs with
-        # cwd=root only. It can walk out and read files outside the
-        # jail. This test proves the gap exists; replace it with a
-        # refusal test the day containment is implemented.
+    def test_shell_child_cannot_read_outside_root(self):
         res = self.box.run(["/bin/sh", "-c", "cat ../outside-marker.txt"],
                            timeout=10)
+        if res.get("containment_refused"):
+            # Unprivileged host: shell execution is disabled entirely
+            # (fail closed). That is the documented fallback.
+            self.assertEqual(res["returncode"], None, res)
+            self.assertIn("containment unavailable", res["stderr"])
+            return
+        self.assertNotEqual(res["returncode"], 0, res)
+        self.assertNotIn("marker-12345", res["stdout"] + res["stderr"])
+        self.assertIn("No such file", res["stderr"])
+
+    def test_shell_child_cannot_read_host_secrets(self):
+        res = self.box.run(
+            ["/bin/sh", "-c", "cat /etc/passwd; cat %s"
+             % (self.base / "host-secret.txt")], timeout=10)
+        if res.get("containment_refused"):
+            self.assertIn("containment unavailable", res["stderr"])
+            return
+        self.assertNotIn("HOSTSECRET987654321",
+                         res["stdout"] + res["stderr"])
+        self.assertNotIn("root:", res["stdout"])
+
+    def test_workspace_is_writable_inside_the_jail(self):
+        res = self.box.run(
+            ["/bin/sh", "-c", "echo written > inside.txt && cat inside.txt"],
+            timeout=10)
+        if res.get("containment_refused"):
+            self.assertIn("containment unavailable", res["stderr"])
+            return
         self.assertEqual(res["returncode"], 0, res)
-        self.assertIn("marker-12345", res["stdout"])
+        self.assertEqual(res["stdout"].strip(), "written")
+        self.assertEqual((self.root / "inside.txt").read_text().strip(),
+                         "written")
+
+    def test_no_network_egress_in_the_jail(self):
+        probe = (
+            "import socket,sys\n"
+            "s=socket.socket(); s.settimeout(2)\n"
+            "rc=s.connect_ex(('1.1.1.1',53))\n"
+            "sys.exit(0 if rc != 0 else 9)\n"
+        )
+        res = self.box.run(
+            ["/bin/sh", "-c", 'python3 -c "%s"' % probe.replace("\n", ";")],
+            timeout=30)
+        if res.get("containment_refused"):
+            self.assertIn("containment unavailable", res["stderr"])
+            return
+        self.assertEqual(res["returncode"], 0, res)
 
 
 if __name__ == "__main__":

@@ -26,8 +26,20 @@ supervisor boundary, not a cgroup: cgroup v2 is writable in this dev
 VM (root), but the deployment (Render free tier) runs unprivileged
 without cgroup write access, so a cgroup boundary would work here
 and fail there. The subreaper needs no privilege and works in both
-places. It does NOT add filesystem or network containment — F3
-Decision B is unchanged; the shell child is still cwd-only.
+places.
+
+Containment (Phase 4 F2): when the parent passes a jail directory
+(``VEKTORCODE_SANDBOX_JAIL``), the launcher also enters a private
+mount + network namespace, builds a tmpfs root, bind-mounts the
+system binary/library directories read-only, bind-mounts the
+workspace at ``/work``, and chroots into it before forking the
+command. Network egress is gone (no interface in the new netns), the
+host filesystem is unreachable (chroot + private namespace), and
+``/proc`` is not mounted (it would expose other processes' roots).
+Any failure in that sequence exits ``JAIL_FAILED_EXIT`` and the
+command does not run. It needs CAP_SYS_ADMIN; on an unprivileged
+host the parent sees the failure and refuses the run (fail closed,
+verified by the runtime probe in sandbox.py — never assumed).
 
 Fail-closed inspection (follow-up 7): the teardown's child
 enumeration distinguishes ordinary exit races from incomplete
@@ -68,11 +80,139 @@ _PR_SET_CHILD_SUBREAPER = 36
 _SYS_PIDFD_OPEN = 434
 _SYS_PIDFD_SEND_SIGNAL = 424
 
+# --- Filesystem + network jail (Phase 4 remediation, F2) ------------
+# The shell child previously ran with the server's whole filesystem and
+# network reachable; cwd was only a starting point. The jail below is
+# an actual boundary: a private mount + network namespace, a tmpfs
+# root, system directories bind-mounted read-only, the workspace
+# bind-mounted at /work, and chroot into it. /proc is NOT mounted (it
+# would expose other processes' roots and /proc/1/root …); the
+# command therefore sees no host processes and no host paths.
+#
+# Honest scope: it needs CAP_SYS_ADMIN (root, or a privileged
+# container). On an unprivileged host (Render's default) unshare()
+# fails and the launcher exits with JAIL_FAILED_EXIT — the parent then
+# refuses to run the command at all (fail closed). The jail does NOT
+# drop the command's UID: inside the chroot it still runs as the
+# server's UID (the workspace files are owned by that UID), so "cannot
+# read host files" comes from chroot + mount namespace, not from
+# privilege separation. Documented in the remediation report.
+_CLONE_NEWNS = 0x00020000
+_CLONE_NEWNET = 0x40000000
+_MS_RDONLY = 1
+_MS_BIND = 4096
+_MS_REC = 16384
+_MS_PRIVATE = 1 << 18
+
+JAIL_ENV = "VEKTORCODE_SANDBOX_JAIL"
+JAIL_FAILED_EXIT = 4
+_JAIL_MARKER = "sandbox jail unavailable: "
+
+# Directories from the host image that are made visible read-only
+# inside the jail (binaries + shared libraries only).
+_JAIL_SYSTEM_DIRS = ("/bin", "/sbin", "/usr", "/lib", "/lib64")
+_JAIL_DEVICES = ("null", "zero", "random", "urandom")
+
+
+def _mount(source, target, fstype, flags, data):
+    libc = _libc()
+    libc.mount.restype = ctypes.c_int
+    libc.mount.argtypes = (ctypes.c_char_p, ctypes.c_char_p,
+                           ctypes.c_char_p, ctypes.c_ulong,
+                           ctypes.c_void_p)
+    ret = libc.mount(
+        source.encode() if source is not None else None,
+        target.encode() if target is not None else None,
+        fstype.encode() if fstype is not None else None,
+        ctypes.c_ulong(flags),
+        data.encode() if data is not None else None)
+    return ret, ctypes.get_errno()
+
+
+def _jail(root):
+    """Enter the filesystem/network jail rooted at `root`.
+
+    Returns None on success (the process is chrooted at /work with a
+    private network namespace and no route out), or a human-readable
+    failure string. The caller treats any failure as fatal: the
+    command is NOT run without the boundary.
+    """
+    if not root or not os.path.isdir(root):
+        return "jail directory is missing: %r" % (root,)
+    libc = _libc()
+    if libc.unshare(_CLONE_NEWNS | _CLONE_NEWNET) != 0:
+        return "unshare(mount+net) failed: errno %d" % ctypes.get_errno()
+    # Keep a handle on the host /proc for the supervisor (teardown
+    # needs it) before the chroot hides /proc from everything else.
+    global _PROC_DIR_FD
+    try:
+        _PROC_DIR_FD = os.open("/proc",
+                               os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as exc:
+        return "cannot open /proc for the supervisor: %s" % exc
+    ret, err = _mount(None, "/", None, _MS_REC | _MS_PRIVATE, None)
+    if ret != 0:
+        return "making mounts private failed: errno %d" % err
+    ret, err = _mount("tmpfs", root, "tmpfs", 0, "size=64m,mode=0755")
+    if ret != 0:
+        return "tmpfs jail root failed: errno %d" % err
+    for name in ("bin", "sbin", "usr", "lib", "lib64", "work",
+                 "tmp", "dev"):
+        try:
+            os.mkdir(os.path.join(root, name))
+        except FileExistsError:
+            pass
+    for name in _JAIL_SYSTEM_DIRS:
+        if not os.path.isdir(name):
+            continue
+        ret, err = _mount(name, os.path.join(root, name.lstrip("/")),
+                          None, _MS_BIND | _MS_REC | _MS_RDONLY, None)
+        if ret != 0:
+            return "bind %s failed: errno %d" % (name, err)
+    ret, err = _mount("tmpfs", os.path.join(root, "tmp"), "tmpfs", 0,
+                      "size=64m,mode=1777")
+    if ret != 0:
+        return "tmpfs /tmp failed: errno %d" % err
+    ret, err = _mount("tmpfs", os.path.join(root, "dev"), "tmpfs", 0,
+                      "size=1m,mode=0755")
+    if ret != 0:
+        return "tmpfs /dev failed: errno %d" % err
+    for dev in _JAIL_DEVICES:
+        source = "/dev/" + dev
+        if not os.path.exists(source):
+            continue
+        target = os.path.join(root, "dev", dev)
+        try:
+            open(target, "a").close()
+        except OSError as exc:
+            return "creating %s failed: %s" % (target, exc)
+        ret, err = _mount(source, target, None, _MS_BIND, None)
+        if ret != 0:
+            return "bind %s failed: errno %d" % (source, err)
+    workspace = os.getcwd()
+    ret, err = _mount(workspace, os.path.join(root, "work"), None,
+                      _MS_BIND | _MS_REC, None)
+    if ret != 0:
+        return "bind workspace failed: errno %d" % err
+    try:
+        os.chroot(root)
+    except OSError as exc:
+        return "chroot failed: %s" % exc
+    try:
+        os.chdir("/work")
+    except OSError as exc:
+        return "chdir /work failed: %s" % exc
+    return None
+
+
 # Teardown bound: 30 rounds x 0.1s = 3s max. The parent's reap wait
 # is 5s, so a launcher that hits this bound still exits in time for
 # the parent to observe it.
 _TEARDOWN_ROUNDS = 30
 _TEARDOWN_DELAY_S = 0.1
+
+# Per-file write cap applied as RLIMIT_FSIZE inside the launcher.
+SANDBOX_MAX_FILE_BYTES = 64 * 1024 * 1024
 
 
 class _IncompleteChildScan(Exception):
@@ -105,14 +245,24 @@ def _libc():
     return ctypes.CDLL("libc.so.6", use_errno=True)
 
 
+# Directory descriptor for /proc, opened BEFORE chroot (Phase 4 F2).
+# The supervisor needs /proc to reap adopted orphans; the jailed
+# command must NOT see /proc (it would expose other processes' roots).
+# None until the jail is entered.
+_PROC_DIR_FD = None
+
+
 def _read_starttime(pid):
     """Start time (clock ticks since boot) of pid, or None when the
     process is gone or unreadable. Read from /proc/<pid>/stat: the
     fields after the comm are state, ppid, pgrp, ..., starttime is
     the 22nd field overall (index 19 after the ')')."""
     try:
-        with open(f"/proc/{pid}/stat", "rb") as f:
-            raw = f.read()
+        if _PROC_DIR_FD is not None:
+            raw = _read_stat_at(str(pid))
+        else:
+            with open(f"/proc/{pid}/stat", "rb") as f:
+                raw = f.read()
         rest = raw[raw.rfind(b")") + 2:].split()
         return int(rest[19])
     except (OSError, ValueError, IndexError):
@@ -178,7 +328,7 @@ def _pidfd_kill(pid, starttime, sig):
         return False
 
 
-def _children_of(pid):
+def _children_of(pid, proc_dir=None):
     """{pid: starttime} for processes whose parent is pid.
 
     Returns None when /proc cannot be listed at all — the caller
@@ -196,20 +346,36 @@ def _children_of(pid):
     on a live daemon's /proc entry was silently skipped and the
     teardown could report complete with the daemon still alive.
     Follow-up 8: ValueError / IndexError were still skipped as
-    "torn reads"; they are now incomplete inspection too.)"""
+    "torn reads"; they are now incomplete inspection too.)
+
+    Phase 4 F2: after chroot there is no /proc in the filesystem, so
+    the launcher uses a directory descriptor opened before the
+    chroot (``_PROC_DIR_FD``). The command never inherits it
+    (O_CLOEXEC), so the jail still has no /proc.
+    """
     found = {}
-    try:
-        names = os.listdir("/proc")
-    except OSError:
-        return None
+    dfd = _PROC_DIR_FD
+    if proc_dir is None and dfd is not None:
+        try:
+            names = os.listdir(dfd)
+        except OSError:
+            return None
+        read_stat = _read_stat_at
+    else:
+        base = proc_dir or "/proc"
+        try:
+            names = os.listdir(base)
+        except OSError:
+            return None
+        def read_stat(name):
+            return _read_stat_path(os.path.join(base, name, "stat"))
     inaccessible = []
     for name in names:
         if not name.isdigit():
             continue
         child = int(name)
         try:
-            with open(f"/proc/{child}/stat", "rb") as f:
-                raw = f.read()
+            raw = read_stat(name)
             rest = raw[raw.rfind(b")") + 2:].split()
             if int(rest[1]) == pid:
                 found[child] = int(rest[19])
@@ -227,6 +393,20 @@ def _children_of(pid):
     if inaccessible:
         raise _IncompleteChildScan(found, inaccessible)
     return found
+
+
+def _read_stat_at(name):
+    """Read <name>/stat through the pre-chroot /proc descriptor."""
+    fd = os.open(name + "/stat", os.O_RDONLY, dir_fd=_PROC_DIR_FD)
+    try:
+        return os.read(fd, 4096)
+    finally:
+        os.close(fd)
+
+
+def _read_stat_path(path):
+    with open(path, "rb") as fh:
+        return fh.read()
 
 
 def _reap_any():
@@ -323,10 +503,25 @@ def main(argv):
     mem_bytes = int(argv[2])
     report_fd = int(argv[3])
     cmd = argv[4:]
+    # The jail directory is passed by the parent; pop it so the command
+    # itself never inherits the variable.
+    jail_root = os.environ.pop(JAIL_ENV, None)
     if resource is None:  # pragma: no cover - non-Unix platforms
+        if jail_root:
+            sys.stderr.write(_JAIL_MARKER + "resource limits unavailable\n")
+            return JAIL_FAILED_EXIT
         os.execvp(cmd[0], cmd)
     resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
     resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
+    # Bound file writes and disable core dumps: a command cannot fill
+    # the disk with a single file (RLIMIT_FSIZE) and cannot dump memory
+    # to a core file. Both are per-process and inherited.
+    try:
+        resource.setrlimit(resource.RLIMIT_FSIZE,
+                           (SANDBOX_MAX_FILE_BYTES, SANDBOX_MAX_FILE_BYTES))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ValueError, OSError):  # pragma: no cover - platform limits
+        pass
     try:
         ret = _libc().prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
     except (AttributeError, OSError):
@@ -336,6 +531,13 @@ def main(argv):
             "sandbox supervisor unavailable: cannot set child "
             "subreaper; command not run\n")
         return 2
+    if jail_root:
+        # Fail closed: a jail that cannot be established means the
+        # command does not run at all.
+        failure = _jail(jail_root)
+        if failure is not None:
+            sys.stderr.write(_JAIL_MARKER + failure + "\n")
+            return JAIL_FAILED_EXIT
     signal.signal(signal.SIGTERM, _request_terminate)
     signal.signal(signal.SIGINT, _request_terminate)
     child = os.fork()

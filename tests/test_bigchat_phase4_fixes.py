@@ -107,6 +107,10 @@ def test_shell_failure_http_and_receipt_no_secret(chat_env, monkeypatch):
         def __init__(self, root):
             pass
 
+        def containment_status(self, refresh=False):
+            return {"available": True, "reason": "test double",
+                    "backend": "test", "checks": {}}
+
         def run(self, c, timeout=300):
             raise OSError(f"boom {FAKE}")
 

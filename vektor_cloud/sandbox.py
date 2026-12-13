@@ -8,10 +8,16 @@ import errno
 import json
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
+
+from vektor_cloud import containment
+from vektor_cloud._sandbox_launcher import JAIL_ENV as LAUNCHER_JAIL_ENV
+from vektor_cloud._sandbox_launcher import JAIL_FAILED_EXIT
 
 _LAUNCHER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "_sandbox_launcher.py")
@@ -499,52 +505,67 @@ class Sandbox:
     def run(self, cmd: list, timeout: int = DEFAULT_TIMEOUT,
             extra_env: dict | None = None,
             cpu_seconds: int | None = None) -> dict:
-        """Run cmd with cwd=root, a scrubbed environment, and F5
-        resource caps. cpu_seconds (defaulting to the wall timeout)
-        is BOTH the per-process RLIMIT_CPU and the whole-tree CPU
-        budget; address space is 512 MB per process, and 512 MB for
-        the whole process tree together, enforced by a watchdog.
+        """Run one command ONLY inside a verified containment boundary.
 
-        How the caps are applied (follow-up 4/5/6): the command is
-        NOT started with preexec_fn — that is unsafe in this
-        server's multithreaded process. Instead the parent execs a
-        small launcher (vektor_cloud/_sandbox_launcher.py), which
-        sets the rlimits in a fresh single-threaded process, makes
-        itself a child subreaper, and then supervises the command.
-        The command runs in its own process group, and the watchdog
-        tracks the tree by process group PLUS ancestry (ppid links),
-        so a child that left the group with setsid()/setpgid() is
-        still monitored and killed while its parent chain is intact.
-        A daemonized descendant is re-parented to the launcher
-        (the subreaper), so it stays in the ancestry, is monitored,
-        and is reaped by the launcher's teardown before the launcher
-        exits — no process outlives run() by daemonizing (follow-up
-        6; the old escape is now a passing containment test, not a
-        limitation). A timeout or a breach kills the whole tree, not
-        just the direct child. Returns "tree_memory_killed" /
-        "tree_cpu_killed": True when the watchdog killed the tree
-        for that cap, "watchdog_failed": True when /proc could not
-        be inspected (the run is then refused or the tree is killed
-        — never left unmonitored), "teardown_incomplete": True when
-        the launcher reports orphans survived its teardown (or its
-        report is missing, or the post-run survivor check finds a
-        tree process still alive), and "supervisor_report_missing":
-        True when the launcher's status report never arrived.
-
-        NOT enforced, and documented as such: process count
-        (RLIMIT_NPROC counts per real UID, and the shell shares its
-        UID with the server itself, so it is not a safe per-command
-        limit — a fork bomb is bounded only by the wall-clock
-        timeout and the tree-memory watchdog, and the teardown loop
-        is bounded at 3s, after which it reports incomplete rather
-        than waiting forever) and network egress (no per-process
-        block exists without namespaces/iptables, which need root —
-        the egress allowlist covers only the app's own HTTP, not the
-        shell). The caps are enforced by a ~50 ms polling monitor,
-        so a fast spike can briefly exceed a cap before the kill
-        lands, and a process that lives and dies between two polls
-        can escape CPU accounting.
+        Phase 4 F2: the sandbox no longer runs a shell child with the
+        server's own filesystem and network reachable. Before the
+        first command in this process, a canary is executed through
+        the same jail path and must prove (a) it cannot read a marker
+        outside the workspace, (b) it cannot reach a TCP listener in
+        the parent's network namespace, (c) the workspace is writable,
+        and (d) no secret-suffixed env vars reach it. If that probe
+        cannot pass — no CAP_SYS_ADMIN, old kernel, no /proc, a
+        broken jail — run() REFUSES: nothing executes and the caller
+        gets ``containment_refused`` with the reason. See
+        vektor_cloud/containment.py and the remediation report for the
+        jail's real limits (it does not drop the server UID; it is
+        chroot + mount/net namespace, not seccomp or a cgroup).
         """
+        status = containment.status(self._probe_runner)
+        if not status.get("available"):
+            return self._containment_refusal(status)
+        result = self._run_unchecked(cmd, timeout=timeout,
+                                     extra_env=extra_env,
+                                     cpu_seconds=cpu_seconds, jail=True)
+        if result.get("containment_refused"):
+            return result
+        result["containment"] = {
+            "backend": status.get("backend"),
+            "verified": True,
+            "checks": status.get("checks") or {}}
+        return result
+
+    def _probe_runner(self, cmd, timeout):
+        """Used by containment.status: same path, no probe recursion."""
+        return self._run_unchecked(cmd, timeout=timeout, jail=True)
+
+    def containment_status(self, refresh: bool = False) -> dict:
+        """Verified containment status for this sandbox (cached)."""
+        return containment.status(self._probe_runner, refresh=refresh)
+
+    @staticmethod
+    def _containment_refusal(status: dict) -> dict:
+        reason = str(status.get("reason") or "containment unavailable")
+        return {"returncode": None,
+                "stdout": "",
+                "stderr": "sandbox containment unavailable; command "
+                          "not run (" + reason[:300] + ")",
+                "timed_out": False,
+                "tree_memory_killed": False,
+                "tree_cpu_killed": False,
+                "watchdog_failed": False,
+                "teardown_incomplete": False,
+                "supervisor_report_missing": False,
+                "containment_refused": True,
+                "containment_reason": reason[:300],
+                "containment": {"backend": status.get("backend"),
+                                "verified": False,
+                                "checks": status.get("checks") or {}}}
+
+    def _run_unchecked(self, cmd: list, timeout: int = DEFAULT_TIMEOUT,
+                       extra_env: dict | None = None,
+                       cpu_seconds: int | None = None,
+                       jail: bool = False) -> dict:
         cpu_limit = timeout if cpu_seconds is None else max(1, cpu_seconds)
         # Fail closed: the aggregate caps need /proc. Refuse to start
         # an unmonitored command instead of running it with only the
@@ -567,11 +588,36 @@ class Sandbox:
         launcher_cmd = [sys.executable or "python3", _LAUNCHER_PATH,
                         str(cpu_limit), str(SANDBOX_MAX_MEMORY_BYTES),
                         str(report_w), *cmd]
-        proc = subprocess.Popen(
-            launcher_cmd, cwd=self._root, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True,
-            env=self._scrubbed_env(extra_env), start_new_session=True,
-            pass_fds=(report_w,))
+        env = self._scrubbed_env(extra_env)
+        jail_dir = None
+        if jail:
+            # The parent owns the jail directory's lifetime: the
+            # launcher mounts a tmpfs over it inside its private
+            # mount namespace, so from the host it stays an empty
+            # directory and the parent removes it after the run.
+            try:
+                jail_dir = tempfile.mkdtemp(prefix="vc-sandbox-jail-")
+            except OSError as exc:
+                return {"returncode": None, "stdout": "",
+                        "stderr": "sandbox jail unavailable: %s" % exc,
+                        "timed_out": False,
+                        "tree_memory_killed": False,
+                        "tree_cpu_killed": False,
+                        "watchdog_failed": False,
+                        "teardown_incomplete": False,
+                        "supervisor_report_missing": False,
+                        "containment_refused": True,
+                        "containment_reason": "jail directory: %s" % exc}
+            env[LAUNCHER_JAIL_ENV] = jail_dir
+        try:
+            proc = subprocess.Popen(
+                launcher_cmd, cwd=self._root, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, env=env,
+                start_new_session=True, pass_fds=(report_w,))
+        except Exception:
+            if jail_dir:
+                shutil.rmtree(jail_dir, ignore_errors=True)
+            raise
         # The parent's copy of the write end must close, or the
         # report read below would never see EOF.
         try:
@@ -679,6 +725,27 @@ class Sandbox:
             if now is not None and now == starttime:
                 teardown_incomplete = True
                 break
+        if jail_dir is not None:
+            # The launcher mounted a tmpfs over this directory inside
+            # its own (now dead) mount namespace; on the host it is
+            # empty. Remove it so runs leave no empty dirs behind.
+            shutil.rmtree(jail_dir, ignore_errors=True)
+        if (jail and returncode == JAIL_FAILED_EXIT
+                and "sandbox jail unavailable" in (err or "")):
+            # Fail closed: the boundary could not be established, so
+            # this is a refusal, not a command result.
+            return {"returncode": None, "stdout": "",
+                    "stderr": "sandbox containment unavailable; "
+                              "command not run",
+                    "timed_out": False,
+                    "tree_memory_killed": mem_breach.is_set(),
+                    "tree_cpu_killed": cpu_breach.is_set(),
+                    "watchdog_failed": watchdog_failed.is_set(),
+                    "teardown_incomplete": False,
+                    "supervisor_report_missing": report_missing,
+                    "containment_refused": True,
+                    "containment_reason":
+                        (err or "").strip()[:300]}
         return {"returncode": returncode,
                 "stdout": (out or "")[:MAX_OUTPUT_CHARS],
                 "stderr": (err or "")[:MAX_OUTPUT_CHARS],

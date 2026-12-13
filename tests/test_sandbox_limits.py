@@ -263,8 +263,13 @@ class ResourceLimitTest(unittest.TestCase):
         # and the marker must never appear even after the daemon's
         # full 30-second sleep would have elapsed. The result must
         # report the containment as complete, not missing.
-        marker = os.path.join(self.tmp.name, "daemon-marker.txt")
-        pidfile = os.path.join(self.tmp.name, "daemon-pid.txt")
+        # Phase 4 F2: the daemon writes RELATIVE paths, so they land in
+        # the jailed workspace (which is this temp dir) — an absolute
+        # host path is no longer reachable from inside the jail.
+        marker = "daemon-marker.txt"
+        pidfile = "daemon-pid.txt"
+        host_pidfile = os.path.join(self.tmp.name, pidfile)
+        host_marker = os.path.join(self.tmp.name, marker)
         daemon = (
             "import os,time; pid = os.fork()\n"
             "if pid > 0: os._exit(0)\n"
@@ -284,15 +289,16 @@ class ResourceLimitTest(unittest.TestCase):
         self.assertFalse(res["supervisor_report_missing"], res)
         self.assertLess(elapsed, 5, res)
         deadline = time.monotonic() + 2
-        while not os.path.exists(pidfile) and time.monotonic() < deadline:
+        while (not os.path.exists(host_pidfile)
+               and time.monotonic() < deadline):
             time.sleep(0.05)
-        self.assertTrue(os.path.exists(pidfile),
+        self.assertTrue(os.path.exists(host_pidfile),
                         "daemon never started")
-        daemon_pid = int(Path(pidfile).read_text())
+        daemon_pid = int(Path(host_pidfile).read_text())
         with self.assertRaises(ProcessLookupError):
             os.kill(daemon_pid, 0)
         time.sleep(3)
-        self.assertFalse(os.path.exists(marker),
+        self.assertFalse(os.path.exists(host_marker),
                          "daemon outlived the run and wrote its marker")
 
     def test_pipe_holding_daemon_is_contained_no_timeout(self):
