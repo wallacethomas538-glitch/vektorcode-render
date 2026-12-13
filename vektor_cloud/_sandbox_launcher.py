@@ -176,11 +176,25 @@ def _bind_readonly(source, target):
     ret, err = _mount(source, target, None, _MS_BIND | _MS_REC, None)
     if ret != 0:
         return "bind %s failed: errno %d" % (source, err)
-    ret, err = _mount(None, target, None,
-                      _MS_BIND | _MS_REC | _MS_REMOUNT | _MS_RDONLY,
-                      None)
-    if ret != 0:
-        return "remount ro %s failed: errno %d" % (source, err)
+    # MS_REC on a remount does NOT recursively remount submounts
+    # (mount(2): MS_REC applies to recursive bind creation). Enumerate
+    # the target and every descendant mount from mountinfo and remount
+    # EACH one read-only; then verify all are ro. Any failure (or an
+    # unreadable mount table) fails closed.
+    entries = _mountinfo_entries()
+    if entries is None:
+        return "mountinfo unavailable for %s" % source
+    prefix = target.rstrip("/") + "/"
+    targets = sorted({mp for mp, _opts in entries
+                      if mp == target or mp.startswith(prefix)},
+                     key=lambda mp: mp.count("/"))
+    if target not in targets:
+        return "bind target missing from mountinfo for %s" % source
+    for mp in targets:
+        ret, err = _mount(None, mp, None,
+                          _MS_BIND | _MS_REMOUNT | _MS_RDONLY, None)
+        if ret != 0:
+            return "remount ro %s (%s) failed: errno %d" % (source, mp, err)
     if not _verify_readonly(target):
         return "read-only verify failed for %s" % source
     return None

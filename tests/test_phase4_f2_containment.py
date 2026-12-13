@@ -256,11 +256,18 @@ def test_bind_readonly_remounts_and_verifies(monkeypatch):
     calls = []
     monkeypatch.setattr(launcher, "_mount",
                         lambda *a: calls.append(a) or (0, 0))
+    monkeypatch.setattr(launcher, "_mountinfo_entries",
+                        lambda: [("/jail/usr", {"rw"}),
+                                 ("/jail/usr/lib", {"rw"})])
     monkeypatch.setattr(launcher, "_verify_readonly", lambda t: True)
     assert launcher._bind_readonly("/usr", "/jail/usr") is None
-    assert len(calls) == 2
-    assert calls[1][3] == (launcher._MS_BIND | launcher._MS_REC
-                           | launcher._MS_REMOUNT | launcher._MS_RDONLY)
+    # bind + one remount per mount (target AND nested submount):
+    # MS_REC remount alone does not recurse into submounts.
+    assert len(calls) == 3
+    assert [c[1] for c in calls[1:]] == ["/jail/usr", "/jail/usr/lib"]
+    for c in calls[1:]:
+        assert c[3] == (launcher._MS_BIND | launcher._MS_REMOUNT
+                        | launcher._MS_RDONLY)
     # remount failure -> failure string (fail closed)
     monkeypatch.setattr(launcher, "_mount",
                         lambda *a: (0, 0) if a[0] else (-1, 1))
@@ -318,3 +325,87 @@ def test_real_jail_system_dir_readonly_fixture(tmp_path):
     assert "SUCCEEDED" not in res.stdout
     assert (fixture / "marker.txt").read_text() == "original"
     assert not (fixture / "probe.txt").exists()
+
+
+def test_verify_readonly_rejects_writable_nested_submount(monkeypatch):
+    """A writable descendant mount must fail verification even when the
+    target itself is ro (fail closed, command never runs)."""
+    from vektor_cloud import _sandbox_launcher as launcher
+    monkeypatch.setattr(launcher, "_mountinfo_entries",
+                        lambda: [("/jail/usr", {"ro"}),
+                                 ("/jail/usr/lib", {"rw"})])
+    assert launcher._verify_readonly("/jail/usr") is False
+    monkeypatch.setattr(launcher, "_mountinfo_entries",
+                        lambda: [("/jail/usr", {"ro"}),
+                                 ("/jail/usr/lib", {"ro"})])
+    assert launcher._verify_readonly("/jail/usr") is True
+    monkeypatch.setattr(launcher, "_mountinfo_entries", lambda: None)
+    assert launcher._verify_readonly("/jail/usr") is False
+
+
+def test_real_jail_nested_submount_readonly(tmp_path):
+    """Real jail: a writable tmpfs submount nested beneath a host-backed
+    system-dir fixture must end up read-only inside the jail (write +
+    append blocked), host fixture unchanged, /proc absent. If the
+    nested mount cannot be made ro the jail must refuse instead."""
+    import subprocess, sys, textwrap
+    fixture = tmp_path / "sysdir"
+    (fixture / "nested").mkdir(parents=True)
+    (fixture / "marker.txt").write_text("original")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    jail_root = tmp_path / "jailroot"
+    jail_root.mkdir()
+    script = textwrap.dedent(f"""
+        import ctypes, os, sys
+        sys.path.insert(0, {os.getcwd()!r})
+        from vektor_cloud import _sandbox_launcher as launcher
+        # Private mount ns, then a WRITABLE nested tmpfs under fixture.
+        libc = launcher._libc()
+        if libc.unshare(launcher._CLONE_NEWNS) != 0:
+            print("JAIL_UNAVAILABLE:unshare"); sys.exit(3)
+        launcher._mount(None, "/", None,
+                        launcher._MS_REC | launcher._MS_PRIVATE, None)
+        ret, err = launcher._mount("tmpfs", {str(fixture / 'nested')!r},
+                                   "tmpfs", 0, "size=1m,mode=0755")
+        if ret != 0:
+            print("JAIL_UNAVAILABLE:nested tmpfs errno=%d" % err); sys.exit(3)
+        with open({str(fixture / 'nested' / 'inner.txt')!r}, "w") as fh:
+            fh.write("inner-original")
+        launcher._JAIL_SYSTEM_DIRS = ({str(fixture)!r},)
+        os.chdir({str(workspace)!r})
+        failure = launcher._jail({str(jail_root)!r})
+        if failure is not None:
+            print("JAIL_REFUSED:" + failure); sys.exit(4)
+        inside = "/" + {str(fixture).lstrip('/')!r}
+        nested = os.path.join(inside, "nested")
+        print("PROC_ABSENT" if not os.path.exists("/proc") else "PROC_PRESENT")
+        for label, path, mode in (
+                ("TOP_WRITE", os.path.join(inside, "probe.txt"), "w"),
+                ("NESTED_WRITE", os.path.join(nested, "probe.txt"), "w"),
+                ("NESTED_APPEND", os.path.join(nested, "inner.txt"), "a")):
+            try:
+                with open(path, mode) as fh:
+                    fh.write("pwned")
+                print(label + "_SUCCEEDED")
+            except OSError as exc:
+                print(label + "_BLOCKED errno=%d" % exc.errno)
+        """)
+    res = subprocess.run([sys.executable, "-c", script],
+                         capture_output=True, text=True, timeout=30)
+    if res.returncode == 3:
+        pytest.skip("containment unavailable: " + res.stdout.strip())
+    # Refusal is also fail-closed acceptable, but must be explicit.
+    if res.returncode == 4:
+        assert "JAIL_REFUSED" in res.stdout
+        assert (fixture / "marker.txt").read_text() == "original"
+        return
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "PROC_ABSENT" in res.stdout
+    assert "TOP_WRITE_BLOCKED" in res.stdout
+    assert "NESTED_WRITE_BLOCKED" in res.stdout
+    assert "NESTED_APPEND_BLOCKED" in res.stdout
+    assert "SUCCEEDED" not in res.stdout
+    assert (fixture / "marker.txt").read_text() == "original"
+    assert not (fixture / "probe.txt").exists()
+    assert not (fixture / "nested" / "probe.txt").exists()
