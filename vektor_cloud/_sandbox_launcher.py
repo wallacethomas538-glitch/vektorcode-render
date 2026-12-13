@@ -76,6 +76,11 @@ except ImportError:  # pragma: no cover - non-Unix platforms
     resource = None
 
 _PR_SET_CHILD_SUBREAPER = 36
+_PR_CAPBSET_DROP = 24
+_PR_SET_NO_NEW_PRIVS = 38
+_PR_CAP_AMBIENT = 47
+_PR_CAP_AMBIENT_CLEAR_ALL = 4
+_SYS_CAPSET = 126  # x86_64; aarch64 = 91, resolved in _drop_capabilities
 # Linux generic syscall numbers (x86_64 and aarch64 agree on these).
 _SYS_PIDFD_OPEN = 434
 _SYS_PIDFD_SEND_SIGNAL = 424
@@ -498,6 +503,34 @@ def _request_terminate(signum, frame):
     _terminate_requested = True
 
 
+def _drop_capabilities():
+    """Clear all capability sets in the command child (Big Chat P1 F2).
+
+    Bounding set dropped cap-by-cap, ambient cleared, no_new_privs set,
+    then capset zeroes effective/permitted/inheritable. Returns True
+    only if every step succeeds; caller fails closed otherwise, so a
+    jailed command can never regain mount access via CAP_SYS_ADMIN.
+    """
+    libc = _libc()
+    if libc.prctl(_PR_CAP_AMBIENT, _PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0:
+        return False
+    for cap in range(41):
+        libc.prctl(_PR_CAPBSET_DROP, cap, 0, 0, 0)  # absent caps: EINVAL ok
+    if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        return False
+    machine = os.uname().machine
+    capset = 91 if machine == "aarch64" else 126
+    class _Hdr(ctypes.Structure):
+        _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
+    class _Data(ctypes.Structure):
+        _fields_ = [("effective", ctypes.c_uint32),
+                    ("permitted", ctypes.c_uint32),
+                    ("inheritable", ctypes.c_uint32)]
+    hdr = _Hdr(0x20080522, 0)  # _LINUX_CAPABILITY_VERSION_3
+    data = (_Data * 2)()
+    return libc.syscall(capset, ctypes.byref(hdr), ctypes.byref(data)) == 0
+
+
 def main(argv):
     cpu_seconds = int(argv[1])
     mem_bytes = int(argv[2])
@@ -549,6 +582,8 @@ def main(argv):
             os.setsid()
         except OSError:
             pass
+        if jail_root and not _drop_capabilities():
+            os._exit(126)  # fail closed: never exec with mount caps
         try:
             os.execvp(cmd[0], cmd)
         except OSError:

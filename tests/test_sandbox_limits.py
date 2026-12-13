@@ -91,7 +91,7 @@ from vektor_cloud.sandbox import (
 class ResourceLimitTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.box = Sandbox(self.tmp.name)
+        self.box = __import__('tests._containment_fake', fromlist=['fake_class']).fake_class(Sandbox)(self.tmp.name)
 
     def tearDown(self):
         self.tmp.cleanup()

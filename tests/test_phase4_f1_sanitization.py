@@ -27,6 +27,8 @@ def shell_env(monkeypatch, tmp_path):
     monkeypatch.delenv("VEKTORCODE_TOOL_PASSWORD", raising=False)
     monkeypatch.setattr(app, "DB", tmp_path / "test.db")
     monkeypatch.setattr(app, "VEKTOR_STATE", tmp_path / "state")
+    from tests._containment_fake import install
+    install(app)
     app._SHELL_APPROVALS.clear()
     app._SHELL_CALL_COUNTS.clear()
     return tmp_path

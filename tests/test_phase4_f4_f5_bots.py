@@ -300,3 +300,13 @@ def test_consumed_and_denied_records_drop_payload(
     with bots._STAGED_LOCK:
         assert bots._STAGED[record["id"]]["task"] == ""
         assert bots._STAGED[record["id"]]["params"] == {}
+
+def test_dict_keys_sanitized():
+    from vektor_cloud.bots import _bounded_result_view
+    view = _bounded_result_view({"sk-livesecret123": {"token=abc123456": 1}},
+                                needles=("caller-secret-99",))
+    blob = str(view)
+    assert "sk-livesecret123" not in blob and "abc123456" not in blob
+    view2 = _bounded_result_view({"caller-secret-99": 1},
+                                 needles=("caller-secret-99",))
+    assert "caller-secret-99" not in str(view2)

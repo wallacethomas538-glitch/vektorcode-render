@@ -640,10 +640,9 @@ def _verify_rollback(stage_fd, dest_dir_fd, dest_name, held,
     state is UNSAFE and must be reported as such, never as "rolled
     back".
 
-    The staging name is recorded as evidence only. A substitute moved
-    back into staging is a safe outcome: nothing unverified is at the
-    destination and nothing was published, so it must not turn a
-    clean destination into a false "unsafe" verdict.
+    Success ALSO requires the staging name to point at the verified
+    held inode (Big Chat P2): a substitute moved back into staging
+    means restoration was NOT verified, even if destination is clear.
     """
     evidence = {"rollback_error":
                 None if rollback_error is None else repr(rollback_error)}
@@ -667,13 +666,16 @@ def _verify_rollback(stage_fd, dest_dir_fd, dest_name, held,
                         follow_symlinks=False)
     except OSError as exc:
         evidence["staged"] = f"unreadable: {exc}"
+        staged_ok = False
     else:
+        staged_ok = ((named.st_dev, named.st_ino)
+                     == (held.st_dev, held.st_ino))
         evidence["staged"] = {
             "dev": named.st_dev, "ino": named.st_ino,
-            "matches_verified_inode": ((named.st_dev, named.st_ino)
-                                       == (held.st_dev, held.st_ino))}
+            "matches_verified_inode": staged_ok}
     evidence["destination_verified"] = verified
-    return verified, evidence
+    evidence["staged_verified"] = staged_ok
+    return verified and staged_ok, evidence
 
 
 def _place_via_renameat2_checked(dfd, stage_fd, dest_dir_fd, dest_name):

@@ -83,9 +83,9 @@ def test_rollback_refusal_is_only_claimed_when_destination_clears(
         monkeypatch.setattr(av, "_renameat2_noreplace", swap_then_rename)
         with pytest.raises(PermissionError) as excinfo:
             _place(dest_fd, stage_fd, dfd)
-        message = str(excinfo.value)
-        assert "rollback verified" in message
-        assert not isinstance(excinfo.value, av.PlacementStateUnverified)
+        # Substitute in staging: restoration NOT verified (Big Chat P2)
+        assert isinstance(excinfo.value, av.PlacementStateUnverified)
+        assert excinfo.value.evidence["staged_verified"] is False
         assert not (tmp_path / DEST).exists()
     finally:
         for fd in (dfd, stage_fd, dest_fd):

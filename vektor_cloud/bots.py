@@ -1238,6 +1238,10 @@ def work_verdict(ctx, task, params):
     failed_n = (int(m_fail.group(1)) if m_fail else 0) + \
                (int(m_err.group(1)) if m_err else 0)
     failing = re.findall(r"FAILED (\S+)", detail)
+    if "containment unavailable" in detail or "containment_refused" in detail:
+        return {"status": "blocked", "verdict": "BLOCKED",
+                "summary": "Sandbox containment unavailable; Verdict "
+                           "cannot certify what it did not run."}
     if "No module named pytest" in detail:
         return {"status": "blocked", "verdict": "BLOCKED",
                 "summary": "pytest is not installed in this environment; "
@@ -2594,7 +2598,13 @@ def _bounded_result_view(obj, depth=0, needles=()):
             if index >= RESULT_VIEW_MAX_ITEMS:
                 out[_TRUNCATED] = True
                 break
-            out[str(key)[:200]] = _bounded_result_view(
+            clean_key = _scrub_value(str(key)[:200], needles)
+            if clean_key in out:  # redaction collision: keep both, leak neither
+                n = 2
+                while f"{clean_key}#{n}" in out:
+                    n += 1
+                clean_key = f"{clean_key}#{n}"
+            out[clean_key] = _bounded_result_view(
                 value, depth + 1, needles)
         return out
     if isinstance(obj, (list, tuple)):

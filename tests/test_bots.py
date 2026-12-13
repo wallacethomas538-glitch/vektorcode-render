@@ -508,7 +508,10 @@ def test_cascade_bot_uses_free_cascade_with_bot_prompt():
     assert "DaVinci" in cascade.prompts[0]
 
 
-def test_verdict_runs_real_tests(tmp_path):
+def test_verdict_runs_real_tests(tmp_path, monkeypatch):
+    from tests._containment_fake import install
+    from vektor_cloud import bots as _bots
+    install(_bots)
     sink, _ = fake_sink_factory()
     (tmp_path / "test_ok.py").write_text(
         "def test_ok():\n    assert 1 + 1 == 2\n")

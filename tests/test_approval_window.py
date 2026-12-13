@@ -47,6 +47,8 @@ class ApprovalWindowTest(unittest.TestCase):
         os.environ["VEKTORCODE_TOOL_PASSWORD"] = "test-owner-password"
         app.DB = Path(cls.tmp.name) / "test.db"
         app.VEKTOR_STATE = Path(cls.tmp.name) / "state"
+        from tests._containment_fake import install
+        cls._restore_sandbox = install(app)
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever,
