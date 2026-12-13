@@ -301,11 +301,16 @@ class SQLiteStore:
         conn = sqlite_connect(self.path)
         try:
             rows = conn.execute(
-                "SELECT * FROM (SELECT * FROM messages WHERE session_id=?"
+                # rowid must be aliased inside the subquery: a plain
+                # SELECT * subquery does not expose rowid to the outer
+                # ORDER BY on all sqlite builds (chat history broke).
+                "SELECT * FROM (SELECT rowid AS _rowid, * FROM messages"
+                " WHERE session_id=?"
                 " ORDER BY created DESC, rowid DESC LIMIT ?)"
-                " ORDER BY created ASC, rowid ASC",
+                " ORDER BY created ASC, _rowid ASC",
                 (session_id, limit)).fetchall()
-            return [dict(row) for row in rows]
+            return [{k: v for k, v in dict(row).items() if k != "_rowid"}
+                    for row in rows]
         finally:
             conn.close()
 

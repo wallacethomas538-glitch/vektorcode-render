@@ -2349,6 +2349,75 @@ def _risk_num(bot):
     return {"low": 2, "medium": 4, "high": 7}.get(bot.risk, 3)
 
 
+def _result_summary(result):
+    """One-line, redacted, capped summary of a bot result for receipts
+    and the chat UI. Returns "" when there is no usable summary —
+    callers must not invent one. Hard cap: 300 chars TOTAL (the
+    [truncated] marker sanitize_output appends counts against it)."""
+    if not isinstance(result, dict):
+        return ""
+    summary = result.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        return ""
+    cleaned = sanitize_output(redact(summary), 300)
+    return cleaned[:300]
+
+
+_RESULT_DETAIL_KEYS = (
+    "findings", "detail", "details", "reply", "research", "evaluation",
+    "draft_body", "evidence", "checks", "fetched", "health_checks",
+    "memory_hits", "verdict", "note", "error", "errors",
+)
+RESULT_DETAIL_MAX_CHARS = 1200
+
+
+def _result_detail(result):
+    """The bot's REAL execution output beyond status/summary: finding
+    lines and detail fields the work function actually produced,
+    redacted and hard-capped. Returns "" when the bot produced no
+    detail payload — callers show status+summary only, never invent
+    detail. Deterministic field order; list items capped at 12 and
+    each line capped at 300 chars so one huge finding cannot starve
+    the remaining findings out of the 1200-char total budget."""
+    if not isinstance(result, dict):
+        return ""
+    lines = []
+
+    def _line(text):
+        cleaned = sanitize_output(redact(text), 300)[:300]
+        if cleaned.strip():
+            lines.append(cleaned)
+
+    for key in _RESULT_DETAIL_KEYS:
+        value = result.get(key)
+        if value is None or value == "" or value == [] or value == {}:
+            continue
+        if isinstance(value, list):
+            for item in value[:12]:
+                if isinstance(item, dict):
+                    bits = []
+                    for sub in ("severity", "check", "message", "detail",
+                                "url", "label", "status", "error"):
+                        v = item.get(sub)
+                        if isinstance(v, str) and v.strip():
+                            bits.append(v.strip())
+                    if bits:
+                        _line(" · ".join(bits))
+                elif isinstance(item, str) and item.strip():
+                    _line(item.strip())
+        elif isinstance(value, dict):
+            try:
+                _line(json.dumps(value, default=str))
+            except (TypeError, ValueError):
+                pass
+        elif isinstance(value, str) and value.strip():
+            _line(value.strip())
+    if not lines:
+        return ""
+    text = sanitize_output(redact("\n".join(lines)), RESULT_DETAIL_MAX_CHARS)
+    return text[:RESULT_DETAIL_MAX_CHARS]
+
+
 def _execute(task, bot, params, route, gate, *, approved, approver,
              sink, store=None, memory=None, cascade=None,
              mcp_caller=None, sandbox_root=None, antivirus=None,
@@ -2372,16 +2441,40 @@ def _execute(task, bot, params, route, gate, *, approved, approver,
                   "summary": redact(f"{type(exc).__name__}: {exc}")[:300]}
     if isinstance(result.get("summary"), str):
         result["summary"] = sanitize_output(result["summary"])
+    # Redact free-text string VALUES inside the result before it
+    # leaves via the API response. Keys and operational string
+    # values that are paths/ids (e.g. quarantine_partial[].path,
+    # findings[].path) are dashboard contract data, not secrets —
+    # the whole-JSON scrub in _redact_detail mangles them to
+    # "[REDACTED]…", which broke test_dashboard_renders_*
+    # (round 2.10). So: recurse values only, redact() each string,
+    # leave keys and non-strings untouched.
+    def _redact_values(obj):
+        if isinstance(obj, str):
+            return redact(obj)
+        if isinstance(obj, dict):
+            return {k: _redact_values(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_redact_values(v) for v in obj]
+        return obj
+
+    result = _redact_values(result)
+    result_summary = _result_summary(result)
+    result_detail = _result_detail(result)
     rid = sink("bot_dispatch",
                _redact_detail({"bot": bot.id, "route": route,
                                "status": result.get("status"),
+                               "result_summary": result_summary,
+                               "result_detail": result_detail,
                                "task": str(task)[:200],
                                "approver": approver if approved else None}),
                bot.risk == "high", approved)
     receipts = [rid] + [r for r in ctx.receipt_ids if r != rid]
     return {"status": result.get("status", "completed"), "bot": bot.id,
             "bot_name": bot.name, "route": route, "gate": gate,
-            "result": result, "receipts": receipts, "executed": True,
+            "result": result, "result_summary": result_summary,
+            "result_detail": result_detail,
+            "receipts": receipts, "executed": True,
             "approved": approved,
             "approver": approver if approved else None}
 
@@ -2587,7 +2680,17 @@ def chat_dispatch(task_text, *, store=None, memory=None, cascade=None,
         out["expires"] = result.get("expires")
     if result.get("result"):
         out["result"] = result["result"]
-        out["result_summary"] = result["result"].get("summary", "")
+        # Server-capped, redacted summary for chat/receipts display
+        # (P2): prefer the execute path's result_summary; fall back to
+        # a one-liner derivation — never raw unbounded bot output.
+        out["result_summary"] = (
+            result.get("result_summary")
+            or _result_summary(result["result"]))
+        # Real execution detail (findings/detail lines), redacted +
+        # capped server-side — the chat UI shows this, not status alone.
+        out["result_detail"] = (
+            result.get("result_detail")
+            or _result_detail(result["result"]))
     return out
 
 

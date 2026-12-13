@@ -628,6 +628,59 @@ def _remove_staging(stage_fd, stage_name, dest_dir_fd, unlink_content,
     return "; ".join(problems) if problems else None
 
 
+def _place_via_renameat2_checked(dfd, stage_fd, dest_dir_fd, dest_name):
+    """Name-based fallback placement, fail-closed (Big Chat Phase 4 P1).
+
+    renameat2 looks the staged file up by name, so it is only allowed
+    when the staging directory is verified private AT PLACEMENT TIME:
+    a directory, owned by this process's euid, mode exactly 0700.
+    Under the module threat model (UID is the isolation boundary) a
+    different-UID writer cannot create/rename/substitute entries
+    inside such a directory, so the name cannot be swapped by an
+    untrusted concurrent process between the identity check and the
+    rename. If privacy cannot be verified, placement refuses and
+    nothing is placed. The staged name must also still name the
+    exact held inode before the rename, and the destination must
+    name that same inode after it; a post-rename mismatch (which
+    would mean the staging privacy assumption was violated) rolls
+    the entry back into staging and raises instead of leaving a
+    substitute at the destination.
+    """
+    stage_st = os.fstat(stage_fd)
+    if (not statmod.S_ISDIR(stage_st.st_mode)
+            or stage_st.st_uid != os.geteuid()
+            or statmod.S_IMODE(stage_st.st_mode) != 0o700):
+        raise PermissionError(
+            "staging directory is not verified private "
+            "(0700, owned by this process); refusing name-based "
+            "placement, nothing placed")
+    held = os.fstat(dfd)
+    named = os.stat(_STAGED_NAME, dir_fd=stage_fd,
+                    follow_symlinks=False)
+    if (held.st_nlink < 1
+            or not statmod.S_ISREG(named.st_mode)
+            or (named.st_dev, named.st_ino)
+               != (held.st_dev, held.st_ino)):
+        raise FileNotFoundError(
+            "staged name no longer names the verified inode; "
+            "refusing placement, nothing placed")
+    _renameat2_noreplace(stage_fd, _STAGED_NAME,
+                         dest_dir_fd, dest_name)
+    placed = os.stat(dest_name, dir_fd=dest_dir_fd,
+                     follow_symlinks=False)
+    if (placed.st_dev, placed.st_ino) != (held.st_dev, held.st_ino):
+        # Substitute reached the destination: roll it back into
+        # staging (name is free after the rename) and fail closed.
+        try:
+            _renameat2_noreplace(dest_dir_fd, dest_name,
+                                 stage_fd, _STAGED_NAME)
+        except OSError:
+            pass
+        raise PermissionError(
+            "placed entry is not the verified inode; "
+            "placement refused and rolled back")
+
+
 def _place_staged(dfd, stage_fd, dest_dir_fd, dest_name):
     """Atomically place the verified staged file at its
     destination name (round 2.12, rewritten round 2.13,
@@ -656,13 +709,17 @@ def _place_staged(dfd, stage_fd, dest_dir_fd, dest_name):
     Fallback: when linkat is genuinely unavailable on the
     platform (non-Linux, unknown architecture, ENOSYS,
     EOPNOTSUPP), renameat2(RENAME_NOREPLACE) from the staging
-    directory — atomic, refuses an existing destination. ON
-    SUCH SYSTEMS PLACEMENT IS NAME-BASED: a substitute planted
-    at the staging name after verification could be placed
-    instead of the verified copy. That is the documented
-    limitation of the fallback; it applies only where linkat
-    cannot exist. If renameat2 is also unavailable, placement
-    fails closed (Renameat2UnavailableError propagates).
+    directory — atomic, refuses an existing destination —
+    ONLY through _place_via_renameat2_checked(): the staging
+    directory must verify private at placement time (0700,
+    this euid), the staged name must still name the held
+    inode, and the placed destination must name that same
+    inode or it is rolled back and placement fails. A
+    different-UID writer cannot substitute inside a verified
+    0700 staging directory (UID isolation boundary); if
+    privacy cannot be verified, nothing is placed. If
+    renameat2 is also unavailable, placement fails closed
+    (Renameat2UnavailableError propagates).
 
     Returns "linkat" or "renameat2". Raises FileExistsError
     when the destination already exists (atomic refusal —
@@ -673,8 +730,36 @@ def _place_staged(dfd, stage_fd, dest_dir_fd, dest_name):
         _linkat_empty_path(dfd, dest_dir_fd, dest_name)
         return "linkat"
     except LinkatUnavailableError:
-        _renameat2_noreplace(stage_fd, _STAGED_NAME,
-                             dest_dir_fd, dest_name)
+        _place_via_renameat2_checked(dfd, stage_fd, dest_dir_fd,
+                                     dest_name)
+        return "renameat2"
+    except FileNotFoundError:
+        # ENOENT from linkat(AT_EMPTY_PATH) has two meanings:
+        #  (a) the staged inode lost its only directory entry
+        #      (nlink == 0) — a substitute replaced the staging
+        #      name after verification; FAIL CLOSED, place nothing.
+        #  (b) this kernel/sandbox cannot link by descriptor at
+        #      all (observed under proot: ENOENT even with
+        #      nlink == 1) while name-based renameat2 works.
+        # Distinguish them by re-validating the held descriptor
+        # against the staging name: fall back ONLY when the name
+        # still names the exact verified inode (dev+ino match,
+        # regular file, nlink >= 1). Any doubt re-raises ENOENT —
+        # the renameat2 fallback is never allowed to place a
+        # substitute (round 2.13 T24a/T24b fail-closed contract).
+        try:
+            held = os.fstat(dfd)
+            named = os.stat(_STAGED_NAME, dir_fd=stage_fd,
+                            follow_symlinks=False)
+        except OSError:
+            raise
+        if (held.st_nlink < 1
+                or not statmod.S_ISREG(named.st_mode)
+                or (named.st_dev, named.st_ino)
+                   != (held.st_dev, held.st_ino)):
+            raise
+        _place_via_renameat2_checked(dfd, stage_fd, dest_dir_fd,
+                                     dest_name)
         return "renameat2"
 
 

@@ -824,9 +824,25 @@ async function decideApproval(item, approve, approveBtn, denyBtn) {
                 + (res.stderr ? '\n[stderr] ' + res.stderr : ''));
         } else if (approve) {
             toast('Approved and executed live.');
+            // Show the REAL bot execution result — server-computed
+            // result_detail (findings/detail lines, redacted + capped
+            // server-side) first, then the headline summary. Status is
+            // context only, never the whole answer. Rendered escaped
+            // via addMessage (linkify escapes first), capped 1200.
+            const summary = (typeof res.result_summary === 'string'
+                && res.result_summary.trim())
+                ? res.result_summary.trim().slice(0, 500)
+                : ((res.result && typeof res.result.summary === 'string'
+                    && res.result.summary.trim())
+                    ? res.result.summary.trim().slice(0, 500) : '');
+            const detail = (typeof res.result_detail === 'string'
+                && res.result_detail.trim())
+                ? res.result_detail.trim().slice(0, 1200) : '';
             addMessage('system', 'Approval Window: bot action approved by you and executed live ('
                 + (res.bot || item.bot || 'bot') + ', status '
-                + ((res.result && res.result.status) || res.status || 'done') + ').');
+                + ((res.result && res.result.status) || res.status || 'done') + ').'
+                + (summary ? '\n' + summary : '')
+                + (detail ? '\nResult:\n' + detail : ''));
         } else {
             toast('Denied — that action will not run.');
         }
@@ -860,9 +876,18 @@ async function loadApprovalReceipts() {
         const when = row.created
             ? new Date(row.created * 1000).toLocaleString() : '';
         const what = detail.command || detail.task || detail.bot || '';
+        // Bot receipts carry the real result summary + detail
+        // (redacted + capped server-side); show them capped here
+        // too. textContent keeps any markup in bot output inert.
+        const summary = typeof detail.result_summary === 'string'
+            ? detail.result_summary.slice(0, 300) : '';
+        const rdetail = typeof detail.result_detail === 'string'
+            ? detail.result_detail.slice(0, 300) : '';
         line.textContent = when + ' · ' + row.action
             + (detail.approver ? ' · approver ' + detail.approver : '')
-            + (what ? ' · ' + String(what).slice(0, 140) : '');
+            + (what ? ' · ' + String(what).slice(0, 140) : '')
+            + (summary ? ' · ' + summary : '')
+            + (rdetail ? ' · ' + rdetail : '');
         box.appendChild(line);
     }
 }
@@ -1093,9 +1118,38 @@ async function readSseReply(res) {
     finishReply(text, doneData);
 }
 
+// Show the REAL bot result in chat (P2): the server returns
+// bot_dispatch {bot, status, executed, result_summary,
+// result_detail} on chat replies. Render the real execution
+// detail (findings/detail lines) escaped via addMessage (never
+// HTML), capped — status alone is not evidence. Staged bots say
+// so honestly; no_route/refused show nothing extra.
+function addBotDispatchNotice(botDispatch) {
+    if (!botDispatch || typeof botDispatch !== 'object') return;
+    const bot = typeof botDispatch.bot === 'string' && botDispatch.bot
+        ? botDispatch.bot : 'bot';
+    if (botDispatch.executed) {
+        const summary = typeof botDispatch.result_summary === 'string'
+            ? botDispatch.result_summary.trim().slice(0, 500) : '';
+        const detail = typeof botDispatch.result_detail === 'string'
+            ? botDispatch.result_detail.trim().slice(0, 1200) : '';
+        const status = typeof botDispatch.status === 'string'
+            && botDispatch.status ? botDispatch.status : 'completed';
+        addMessage('system', 'Bot ' + bot + ' ran — status ' + status
+            + (summary ? ':\n' + summary : ' (no summary returned).')
+            + (detail ? '\nResult:\n' + detail : ''));
+    } else if (botDispatch.status === 'staged_for_approval') {
+        addMessage('system', 'Bot ' + bot
+            + ' is staged for your approval in the Approval Window — it has not run yet.');
+    }
+}
+
 function finishReply(text, data) {
     chatHistory.push({ role: 'assistant', content: text });
     addMessage('agent', text);
+    if (data && data.bot_dispatch) {
+        addBotDispatchNotice(data.bot_dispatch);
+    }
     if (data && Array.isArray(data.tools_used) && data.tools_used.length) {
         addToolResults(data.tools_used);
     }

@@ -13,6 +13,7 @@ from vektor_cloud import personas as persona_system
 from vektor_cloud import composio_mcp, mcp_client
 from vektor_cloud.aegis import aegis_gate
 from vektor_cloud.sandbox import DEFAULT_TIMEOUT as SANDBOX_TIMEOUT, Sandbox
+from vektor_cloud.receipts import redact as _redact_secret_text
 from vektor_cloud.skills import (discover_skills, format_skill_for_prompt,
                                  load_skill, load_skill_reference)
 from vektor_cloud.egress import (EgressBlocked, guard_url, load_mcp_hosts,
@@ -1088,8 +1089,42 @@ def append_shared_file(path, heading, content):
 def db():
     return sqlite_connect(DB)
 
+def _redact_receipt_value(value):
+    """Recursively redact secret-shaped strings before persistence.
+
+    Receipts are an audit trail, not a secret store: a shell command
+    (or any other detail) carrying a token/password must never land
+    in the receipts DB raw. Fingerprints/approval IDs are hex/UUID
+    shaped and survive redact() unchanged, preserving audit binding.
+    """
+    if isinstance(value, str):
+        return _redact_secret_text(value)
+    if isinstance(value, dict):
+        return {k: _redact_receipt_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_receipt_value(v) for v in value]
+    return value
+
+
+def _scrub_command_tokens(text, command):
+    """Remove literal command tokens from a failure message.
+
+    redact() catches credential SHAPES; a sandbox exception could
+    echo a bare secret value from the command with no shape around
+    it. Any command token (>=8 chars) appearing in the message is
+    replaced, so the failure path cannot leak what the command
+    carried even when it has no recognizable credential shape.
+    """
+    import re as _re
+    for token in set(_re.split(r"[^A-Za-z0-9_\-+/\.]", command or "")):
+        if len(token) >= 8 and token in text:
+            text = text.replace(token, "[REDACTED]")
+    return text
+
+
 def receipt(action, detail, sensitive=False, approved=False):
-    return store().add_receipt(action, detail, sensitive, approved)
+    return store().add_receipt(
+        action, _redact_receipt_value(detail), sensitive, approved)
 
 
 def _reset_mcp_caches():
@@ -1410,9 +1445,27 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             timeout_s = SANDBOX_TIMEOUT
         timeout_s = max(1, min(120, timeout_s))
-        sandbox = Sandbox(str(self._shell_workdir()))
-        result = sandbox.run(["/bin/sh", "-c", command],
-                             timeout=timeout_s)
+        try:
+            sandbox = Sandbox(str(self._shell_workdir()))
+            result = sandbox.run(["/bin/sh", "-c", command],
+                                 timeout=timeout_s)
+        except Exception as exc:  # noqa: BLE001 - sandbox failure is receipted evidence
+            # The single-use approval has already been consumed above.
+            # An unexpected sandbox/launcher exception must still leave
+            # a failure receipt and a controlled tool error; it must not
+            # escape as an unhandled exception with no audit trail.
+            failure = _scrub_command_tokens(
+                _redact_secret_text(f"{type(exc).__name__}: {exc}")
+                .replace("\x1b", ""), command)[:300]
+            receipt("shell_failed",
+                    {"approval_id": approval_id,
+                     "command": command[:500],
+                     "session_id": sid or "",
+                     "error": failure}, True, True)
+            return ({"ok": False, "executed": False,
+                     "approval_id": approval_id,
+                     "error": "Sandbox execution failed: " + failure},
+                    "run_shell")
         receipt("shell_executed",
                 {"command": command[:500],
                  "returncode": result["returncode"],
@@ -1676,12 +1729,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _finish_stream(self, sid, provider, model, message, tools_used, started,
-                       bot_dispatch=None):
+                       bot_dispatch=None, persona_audit=None):
         """Persist the streamed reply, log the receipt, emit the done event."""
         latency = round((time.time() - started) * 1000)
         store().add_message(sid, "assistant", message, model, provider)
         receipt("vektor_chat", {"provider": provider, "model": model,
                                 "latency_ms": latency, "stream": True})
+        if persona_audit:
+            receipt("persona_chat",
+                    {**persona_audit,
+                     "model": f"{persona_audit.get('provider_id', provider)}:{model}",
+                     "status": "completed"}, True)
         self._sse({"type": "done", "ok": True, "message": message,
                    "model": model, "provider": provider,
                    "latency_ms": latency, "session_id": sid,
@@ -1702,18 +1760,23 @@ class Handler(BaseHTTPRequestHandler):
 
         # Optional JoJoes persona: validated against the registry up
         # front. A persona only sets system-prompt text — it grants no
-        # approval and changes no dispatch classification. Unknown
-        # persona is a clean 400; nothing executes.
+        # approval and changes no dispatch classification. Unknown or
+        # over-long persona is a clean 400; a missing/malformed
+        # registry is a clean 500. Nothing executes on either refusal.
         persona_prompt = None
-        persona_name = data.get("persona")
-        if persona_name is not None and str(persona_name).strip():
-            if not isinstance(persona_name, str):
+        persona_name = None
+        persona_audit = None
+        raw_persona = data.get("persona")
+        if raw_persona is not None and str(raw_persona).strip():
+            if not isinstance(raw_persona, str):
                 self.send_json({"ok": False, "error": "persona must be a string", "retryable": False}, 400); return
+            if len(raw_persona) > persona_system.MAX_PERSONA_NAME_CHARS:
+                self.send_json({"ok": False, "error": f"persona name too long (max {persona_system.MAX_PERSONA_NAME_CHARS} characters)", "retryable": False}, 400); return
             try:
-                persona_prompt = persona_system.build_agent_system_prompt(persona_name)
+                persona_name, persona_prompt = persona_system.build_agent_system_prompt(raw_persona)
             except ValueError as exc:
                 self.send_json({"ok": False, "error": str(exc), "retryable": False}, 400); return
-            except FileNotFoundError:
+            except persona_system.PersonaRegistryError:
                 self.send_json({"ok": False, "error": "Persona registry unavailable", "retryable": False}, 500); return
 
         selected = resolve_model_id(self, data.get("model"))
@@ -1788,8 +1851,24 @@ class Handler(BaseHTTPRequestHandler):
             {"role": m["role"], "content": m["content"]} for m in history]
         if persona_prompt:
             # Persona rides as a second system message (same pattern as
-            # skills): identity/memory prompt stays primary.
+            # skills): identity/memory prompt stays primary. Audit it:
+            # every persona-colored turn is receipted by CANONICAL name
+            # (registry key), with the model that answered and the
+            # session identity — never the raw client string, so the
+            # trail cannot be spoofed with case/whitespace variants.
             llm_messages.insert(1, {"role": "system", "content": persona_prompt})
+            # Attempted only: the completed persona_chat receipt is
+            # written after a model reply actually succeeds (see
+            # _chat_once/_finish_stream), so a provider failure never
+            # leaves a success-implying audit record.
+            receipt("persona_chat_attempted",
+                    {"persona": persona_name,
+                     "model": f"{pid}:{model}",
+                     "session_id": sid,
+                     "status": "attempted",
+                     "approver": _approver_identity(self)}, True)
+            persona_audit = {"persona": persona_name, "session_id": sid,
+                             "approver": _approver_identity(self)}
 
         # --- Skill invocation: /skill <slug> loads an installed skill ---
         # Also accepts an explicit "skill" field in the chat payload.
@@ -1878,11 +1957,11 @@ class Handler(BaseHTTPRequestHandler):
                     f"approval; never claim it executed.]")})
 
         if data.get("stream"):
-            self._chat_stream(sid, candidates, llm_messages, skill_slug, bot_dispatch)
+            self._chat_stream(sid, candidates, llm_messages, skill_slug, bot_dispatch, ({**persona_audit, "provider_id": pid} if persona_audit else None))
             return
-        self._chat_once(sid, candidates, llm_messages, skill_slug, bot_dispatch)
+        self._chat_once(sid, candidates, llm_messages, skill_slug, bot_dispatch, ({**persona_audit, "provider_id": pid} if persona_audit else None))
 
-    def _chat_once(self, sid, candidates, llm_messages, skill_slug=None, bot_dispatch=None):
+    def _chat_once(self, sid, candidates, llm_messages, skill_slug=None, bot_dispatch=None, persona_audit=None):
         """Non-streaming chat: try each candidate provider in order.
 
         Within a provider, rotate through its key pool on
@@ -1916,6 +1995,11 @@ class Handler(BaseHTTPRequestHandler):
                     latency = round((time.time() - started) * 1000)
                     store().add_message(sid, "assistant", message, model, provider)
                     receipt("vektor_chat", {"provider": provider, "model": model, "latency_ms": latency, "attempt": attempt + 1})
+                    if persona_audit:
+                        receipt("persona_chat",
+                                {**persona_audit,
+                                 "model": f"{pid}:{model}",
+                                 "status": "completed"}, True)
                     self.send_json({"ok": True, "message": message, "model": model, "provider": provider, "latency_ms": latency, "session_id": sid, "tools_used": tools_used, "bot_dispatch": bot_dispatch})
                     return
                 except EgressBlocked as exc:
@@ -1936,7 +2020,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "LLM unavailable: " + str(exc)[:240], "retryable": True, "session_id": sid}, 502); return
         self.send_json({"ok": False, "error": last_error, "retryable": True, "session_id": sid, "attempts": attempt_errors}, last_status)
 
-    def _chat_stream(self, sid, candidates, llm_messages, skill_slug=None, bot_dispatch=None):
+    def _chat_stream(self, sid, candidates, llm_messages, skill_slug=None, bot_dispatch=None, persona_audit=None):
         """Streaming chat: SSE tokens, with a full-reply fallback.
 
         Tries each candidate provider in order (same fallback as
@@ -2002,7 +2086,7 @@ class Handler(BaseHTTPRequestHandler):
                             message, tools_used = self._resolve_tools(result, endpoint, headers, model, llm_messages, sid, skill_slug)
                             if isinstance(message, str) and message.strip():
                                 self._sse({"type": "delta", "content": message})
-                                self._finish_stream(sid, provider, model, message, tools_used, started, bot_dispatch)
+                                self._finish_stream(sid, provider, model, message, tools_used, started, bot_dispatch, ({**persona_audit, "provider_id": pid} if persona_audit else None))
                             else:
                                 self._sse({"type": "error", "ok": False, "error": "Provider returned an empty reply", "retryable": True, "session_id": sid})
                             return
@@ -2036,7 +2120,7 @@ class Handler(BaseHTTPRequestHandler):
                             message, tools_used = self._resolve_tools(result, endpoint, headers, model, llm_messages, sid, skill_slug)
                             if isinstance(message, str) and message.strip():
                                 self._sse({"type": "delta", "content": message})
-                                self._finish_stream(sid, provider, model, message, tools_used, started, bot_dispatch)
+                                self._finish_stream(sid, provider, model, message, tools_used, started, bot_dispatch, ({**persona_audit, "provider_id": pid} if persona_audit else None))
                             else:
                                 self._sse({"type": "error", "ok": False, "error": "Provider returned an empty reply", "retryable": True, "session_id": sid})
                             return
@@ -2044,7 +2128,7 @@ class Handler(BaseHTTPRequestHandler):
                         if not message.strip():
                             self._sse({"type": "error", "ok": False, "error": "Provider returned an empty reply", "retryable": True, "session_id": sid})
                             return
-                        self._finish_stream(sid, provider, model, message, [], started, bot_dispatch)
+                        self._finish_stream(sid, provider, model, message, [], started, bot_dispatch, ({**persona_audit, "provider_id": pid} if persona_audit else None))
                         return
                 except (HTTPError, URLError, TimeoutError, ValueError, EgressBlocked) as exc:
                     self._sse({"type": "error", "ok": False, "error": "Stream failed: " + str(exc)[:200], "retryable": True, "session_id": sid})
@@ -2221,7 +2305,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/personas":
             try:
                 self.send_json(persona_system.roster())
-            except FileNotFoundError:
+            except persona_system.PersonaRegistryError:
                 self.send_json({"ok": False, "error": "Persona registry unavailable"}, 500)
             return
         if self.path == "/api/bots/staged":
@@ -2325,7 +2409,7 @@ class Handler(BaseHTTPRequestHandler):
             # executed receipts with approver identity + timestamps.
             if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
             actions = {"shell_staged", "shell_approved", "shell_denied",
-                       "shell_executed", "shell_refused",
+                       "shell_executed", "shell_refused", "shell_failed",
                        "bot_dispatch_staged", "bot_approved",
                        "bot_denied", "bot_approval_refused",
                        "bot_dispatch"}
@@ -2664,9 +2748,17 @@ class Handler(BaseHTTPRequestHandler):
             # the sandbox; output + receipts return in this response.
             # The approver identity comes from the session only; any
             # client-supplied "approved"/"approver" field is ignored.
+            # The shell tool setting is RECHECKED at execution time
+            # (P2): disabling shell in Settings after staging must
+            # refuse the approve tap — approval never runs a tool the
+            # owner has since turned off. Checked before the
+            # single-use approval is consumed, so the staged record
+            # survives to expire unused.
             if not require_auth(self): self.send_json({"ok":False,"error":"Authentication required"}, 401); return
             if self.setting("kill_switch", False):
                 self.send_json({"ok":False,"error":"Kill switch is active"}, 423); return
+            if "shell" not in set(self.setting("tools", [])):
+                self.send_json({"ok":False,"error":"Shell tool is disabled"}, 403); return
             approval_id = data.get("approval_id", "")
             if not isinstance(approval_id, str) or not approval_id:
                 self.send_json({"ok":False,"error":"approval_id is required"}, 400); return
@@ -2716,9 +2808,31 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 timeout_s = SANDBOX_TIMEOUT
             timeout_s = max(1, min(120, timeout_s))
-            sandbox = Sandbox(str(self._shell_workdir()))
-            result = sandbox.run(["/bin/sh", "-c", command],
-                                 timeout=timeout_s)
+            try:
+                sandbox = Sandbox(str(self._shell_workdir()))
+                result = sandbox.run(["/bin/sh", "-c", command],
+                                     timeout=timeout_s)
+            except Exception as exc:  # noqa: BLE001 - sandbox failure is receipted evidence
+                # The single-use approval has already been consumed
+                # above. An unexpected sandbox/launcher exception must
+                # still leave a failure receipt and a controlled
+                # response; it must not escape as an unhandled handler
+                # error with no audit trail.
+                failure = _scrub_command_tokens(
+                    _redact_secret_text(f"{type(exc).__name__}: {exc}")
+                    .replace("\x1b", ""), command)[:300]
+                receipt("shell_failed",
+                        {"approval_id": approval_id,
+                         "command": command[:500],
+                         "fingerprint": fingerprint,
+                         "approver": approver,
+                         "error": failure}, True, True)
+                self.send_json({"ok": False, "executed": False,
+                                "approval_id": approval_id,
+                                "command": _redact_secret_text(command),
+                                "fingerprint": fingerprint,
+                                "approver": approver,
+                                "error": "Sandbox execution failed: " + failure}, 500); return
             receipt("shell_executed",
                     {"approval_id": approval_id,
                      "command": command[:500],

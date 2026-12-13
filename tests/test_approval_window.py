@@ -197,6 +197,140 @@ class ApprovalWindowTest(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertIn("does not match", res["error"])
 
+    def test_approve_refused_when_shell_disabled_after_staging(self):
+        # P2 regression: stage with shell ON, disable shell in
+        # Settings, then tap Approve — must refuse (403) and execute
+        # NOTHING. The single-use approval is not consumed by the
+        # refusal; re-enabling shell lets the same tap execute.
+        aid = self._stage_shell("echo p2-marker > p2-marker.txt")
+        self.stub.save_setting("tools", [])
+        status, body, _ = _http(
+            self.port, "POST", "/api/shell/approve",
+            {"approval_id": aid}, cookie=self.cookie)
+        self.assertEqual(status, 403, body)
+        self.assertIn("disabled", body["error"].lower())
+        self.assertFalse(body.get("executed", False))
+        self.assertFalse(
+            (app.VEKTOR_STATE / "sandbox" / "p2-marker.txt").exists())
+        # Not consumed by the refusal: still staged, still pending.
+        self.assertFalse(app._SHELL_APPROVALS[aid]["used"])
+        status, body, _ = _http(self.port, "GET",
+                                "/api/approvals/pending",
+                                cookie=self.cookie)
+        self.assertIn(aid, [i["id"] for i in body["pending"]])
+        # Re-enable: the same approval now executes live.
+        self.stub.save_setting("tools", ["shell"])
+        status, body, _ = _http(
+            self.port, "POST", "/api/shell/approve",
+            {"approval_id": aid}, cookie=self.cookie)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["executed"])
+        self.assertTrue(
+            (app.VEKTOR_STATE / "sandbox" / "p2-marker.txt").exists())
+
+    def test_sandbox_exception_produces_failure_receipt(self):
+        # Phase 4: the approve tap consumes the single-use approval,
+        # then the sandbox raises unexpectedly. The handler must not
+        # leak an unhandled exception: it returns a controlled 500,
+        # writes shell_failed (visible in the approval receipts feed),
+        # and the consumed approval still cannot be replayed.
+        aid = self._stage_shell("echo should-not-claim-success")
+        original_sandbox = app.Sandbox
+
+        class ExplodingSandbox:
+            def __init__(self, root):
+                self.root = root
+
+            def run(self, cmd, timeout=300):
+                raise RuntimeError(
+                    "launcher exploded token=sk-secretvalue123")
+
+        app.Sandbox = ExplodingSandbox
+        try:
+            status, body, _ = _http(
+                self.port, "POST", "/api/shell/approve",
+                {"approval_id": aid}, cookie=self.cookie)
+        finally:
+            app.Sandbox = original_sandbox
+
+        self.assertEqual(status, 500, body)
+        self.assertFalse(body["ok"])
+        self.assertFalse(body["executed"])
+        self.assertEqual(body["approval_id"], aid)
+        self.assertIn("Sandbox execution failed", body["error"])
+        self.assertIn("RuntimeError", body["error"])
+        self.assertNotIn("sk-secretvalue123", json.dumps(body))
+        self.assertTrue(body["approver"].startswith("vc-auth:"))
+        self.assertTrue(body["fingerprint"])
+        expected_fingerprint = body["fingerprint"]
+        self.assertTrue(app._SHELL_APPROVALS[aid]["used"])
+
+        status, body, _ = _http(self.port, "GET",
+                                "/api/approvals/receipts",
+                                cookie=self.cookie)
+        self.assertEqual(status, 200, body)
+        failed = [r for r in body["receipts"]
+                  if r["action"] == "shell_failed"
+                  and r["detail"].get("approval_id") == aid]
+        self.assertEqual(len(failed), 1, body["receipts"])
+        detail = failed[0]["detail"]
+        self.assertEqual(detail["approval_id"], aid)
+        self.assertEqual(detail["fingerprint"], expected_fingerprint)
+        self.assertIn("RuntimeError", detail["error"])
+        self.assertNotIn("sk-secretvalue123", json.dumps(failed))
+
+        # Single-use still holds after the failure: replay is refused.
+        status, _, _ = _http(self.port, "POST", "/api/shell/approve",
+                             {"approval_id": aid}, cookie=self.cookie)
+        self.assertEqual(status, 409)
+
+    def test_model_reissue_sandbox_exception_produces_failure_receipt(self):
+        # Phase 4 companion seam: after a real approve tap sets the
+        # approval approved (without running), the model-path consume
+        # runs the sandbox. If that raises, the tool returns a
+        # controlled error dict and writes shell_failed instead of
+        # propagating the exception into chat handling.
+        aid = self._stage_shell("echo model-path-failure")
+        with app._SHELL_APPROVALS_LOCK:
+            app._SHELL_APPROVALS[aid]["approved"] = True
+            app._SHELL_APPROVALS[aid]["approver"] = "vc-auth:test"
+
+        original_sandbox = app.Sandbox
+
+        class ExplodingSandbox:
+            def __init__(self, root):
+                self.root = root
+
+            def run(self, cmd, timeout=300):
+                raise OSError("launcher missing")
+
+        app.Sandbox = ExplodingSandbox
+        try:
+            res, entry = app.Handler._run_tool_call(
+                self.stub, "run_shell",
+                {"command": "echo model-path-failure",
+                 "approval_id": aid}, self.sid)
+        finally:
+            app.Sandbox = original_sandbox
+
+        self.assertEqual(entry, "run_shell")
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["executed"])
+        self.assertEqual(res["approval_id"], aid)
+        self.assertIn("Sandbox execution failed", res["error"])
+        self.assertIn("OSError", res["error"])
+        self.assertTrue(app._SHELL_APPROVALS[aid]["used"])
+
+        status, body, _ = _http(self.port, "GET",
+                                "/api/approvals/receipts",
+                                cookie=self.cookie)
+        self.assertEqual(status, 200, body)
+        failed = [r for r in body["receipts"]
+                  if r["action"] == "shell_failed"
+                  and r["detail"].get("approval_id") == aid]
+        self.assertEqual(len(failed), 1, body["receipts"])
+        self.assertEqual(failed[0]["detail"]["approval_id"], aid)
+
 
 if __name__ == "__main__":
     unittest.main()
