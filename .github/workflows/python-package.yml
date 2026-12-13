@@ -29,3 +29,14 @@ jobs:
     - name: Test with pytest
       run: |
         python -m pytest tests/ test_app.py -q
+    - name: Real-jail containment (privileged, no skip allowed)
+      run: |
+        # GitHub ubuntu runners grant passwordless sudo: real mount
+        # namespace, recursive bind, per-mount RO remount, live
+        # mountinfo. A skip here is a FAILURE, not a pass.
+        sudo -E "$(which python)" -m pytest -v -rs \
+          tests/test_phase4_f2_containment.py::test_real_jail_nested_submount_readonly \
+          tests/test_phase4_f2_containment.py::test_real_jail_system_dir_readonly_fixture \
+          2>&1 | tee /tmp/containment.log
+        grep -q "2 passed" /tmp/containment.log
+        ! grep -qi "skipped" /tmp/containment.log
