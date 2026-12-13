@@ -142,7 +142,14 @@ def test_launcher_failure_consumes_approval_and_receipts(tmp_path,
     stub.headers = {}
     stub.save_setting("tools", ["shell"])
     stub.save_setting("kill_switch", False)
+    from tests._containment_fake import install
+    restore_fake = install(app)
+    try:
+        _launcher_failure_body(app, stub)
+    finally:
+        restore_fake()
 
+def _launcher_failure_body(app, stub):
     staged, _ = app.Handler._run_tool_call(
         stub, "run_shell", {"command": "echo launcher-test"}, "s2")
     assert staged.get("approval_required"), staged
@@ -199,3 +206,32 @@ def test_capability_drop_helper_present():
     src = pathlib.Path("vektor_cloud/_sandbox_launcher.py").read_text()
     assert "_PR_CAPBSET_DROP" in src and "_drop_capabilities" in src
     assert "os._exit(126)" in src  # fail closed before exec
+
+def test_capbset_drop_genuine_failure_fails_closed(monkeypatch):
+    """PR_CAPBSET_DROP failure on a defined cap => False (fail closed);
+    EINVAL only beyond cap_last_cap is tolerated."""
+    import ctypes, errno as _errno
+    from vektor_cloud import _sandbox_launcher as launcher
+    class FakeLibc:
+        def __init__(self, fail_cap, err):
+            self.fail_cap, self.err = fail_cap, err
+        def prctl(self, op, a1=0, *rest):
+            if op == launcher._PR_CAPBSET_DROP and a1 == self.fail_cap:
+                ctypes.set_errno(self.err)
+                return -1
+            return 0
+        def syscall(self, *a):
+            return 0
+    # genuine failure (EPERM) on defined cap 21 (CAP_SYS_ADMIN)
+    monkeypatch.setattr(launcher, "_libc", lambda: FakeLibc(21, _errno.EPERM))
+    assert launcher._drop_capabilities() is False
+    # EINVAL on a defined cap is also genuine
+    monkeypatch.setattr(launcher, "_libc", lambda: FakeLibc(21, _errno.EINVAL))
+    assert launcher._drop_capabilities() is False
+    # EINVAL beyond last cap (loop goes to 40; kernels define <=40)
+    monkeypatch.setattr(launcher, "_libc", lambda: FakeLibc(40, _errno.EINVAL))
+    try:
+        last = int(open("/proc/sys/kernel/cap_last_cap").read())
+    except Exception:
+        last = 40
+    assert launcher._drop_capabilities() is (40 > last)

@@ -25,7 +25,10 @@ def chat_env(monkeypatch, tmp_path):
     monkeypatch.setenv("GROQ_KEYS", "k-test")
     monkeypatch.setitem(app.KEY_POOLS, "groq", ["k-test"])
     monkeypatch.setitem(app.KEY_INDEX, "groq", 0)
-    return tmp_path
+    from tests._containment_fake import install
+    restore = install(app)
+    yield tmp_path
+    restore()
 
 
 def make_handler(body):

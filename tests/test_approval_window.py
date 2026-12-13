@@ -64,6 +64,7 @@ class ApprovalWindowTest(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join(timeout=5)
+        cls._restore_sandbox()
         app.DB, app.VEKTOR_STATE = cls.old_db, cls.old_state
         if cls.old_pw is None:
             os.environ.pop("VEKTORCODE_TOOL_PASSWORD", None)

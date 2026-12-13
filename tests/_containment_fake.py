@@ -21,7 +21,13 @@ def install(module):
                                        extra_env=extra_env,
                                        cpu_seconds=cpu_seconds, jail=False)
     module.Sandbox = FakeSandbox
-    return lambda: setattr(module, "Sandbox", real)
+    done = []
+    def restore():
+        if not done:
+            done.append(True)
+            if module.Sandbox is FakeSandbox:
+                module.Sandbox = real
+    return restore
 def fake_class(real):
     try:
         with tempfile.TemporaryDirectory() as d:
@@ -38,3 +44,12 @@ def fake_class(real):
                                        extra_env=extra_env,
                                        cpu_seconds=cpu_seconds, jail=False)
     return FakeSandbox
+
+from contextlib import contextmanager
+@contextmanager
+def installed(module):
+    restore = install(module)
+    try:
+        yield
+    finally:
+        restore()

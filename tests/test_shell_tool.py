@@ -49,6 +49,7 @@ class ShellToolTest(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join(timeout=5)
+        cls._restore_sandbox()
         app.DB, app.VEKTOR_STATE = cls.old_db, cls.old_state
         cls.tmp.cleanup()
 

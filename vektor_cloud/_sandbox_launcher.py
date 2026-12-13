@@ -514,8 +514,19 @@ def _drop_capabilities():
     libc = _libc()
     if libc.prctl(_PR_CAP_AMBIENT, _PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0:
         return False
+    try:
+        with open("/proc/sys/kernel/cap_last_cap") as fh:
+            last_cap = int(fh.read().strip())
+    except (OSError, ValueError):
+        return False  # cannot tell unavailable caps from real failures
     for cap in range(41):
-        libc.prctl(_PR_CAPBSET_DROP, cap, 0, 0, 0)  # absent caps: EINVAL ok
+        ctypes.set_errno(0)
+        if libc.prctl(_PR_CAPBSET_DROP, cap, 0, 0, 0) != 0:
+            # EINVAL is expected only for caps this kernel does not
+            # define (cap > cap_last_cap). Any failure dropping a
+            # defined cap is genuine: fail closed, never exec.
+            if not (cap > last_cap and ctypes.get_errno() == errno.EINVAL):
+                return False
     if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
         return False
     machine = os.uname().machine

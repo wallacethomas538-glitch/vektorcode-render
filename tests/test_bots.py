@@ -511,7 +511,13 @@ def test_cascade_bot_uses_free_cascade_with_bot_prompt():
 def test_verdict_runs_real_tests(tmp_path, monkeypatch):
     from tests._containment_fake import install
     from vektor_cloud import bots as _bots
-    install(_bots)
+    restore = install(_bots)
+    try:
+        _verdict_body(tmp_path, fake_sink_factory)
+    finally:
+        restore()
+
+def _verdict_body(tmp_path, fake_sink_factory):
     sink, _ = fake_sink_factory()
     (tmp_path / "test_ok.py").write_text(
         "def test_ok():\n    assert 1 + 1 == 2\n")
@@ -1244,7 +1250,7 @@ def test_all_27_bots_dispatch_smoke(tmp_path):
               resolver=PUBLIC_RESOLVER)
     assert len(bots.BOTS) == 27
     allowed = {"completed", "staged_for_approval", "needs_input",
-               "unavailable", "denied", "failed"}
+               "unavailable", "denied", "failed", "blocked"}
     for bot_id in sorted(bots.BOTS):
         result = bots.dispatch("smoke", bot_id=bot_id,
                                params={"path": str(tmp_path)}, **kw)
