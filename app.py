@@ -1650,18 +1650,22 @@ class Handler(BaseHTTPRequestHandler):
 
         # Optional JoJoes persona: validated against the registry up
         # front. A persona only sets system-prompt text — it grants no
-        # approval and changes no dispatch classification. Unknown
-        # persona is a clean 400; nothing executes.
+        # approval and changes no dispatch classification. Unknown or
+        # over-long persona is a clean 400; a missing/malformed
+        # registry is a clean 500. Nothing executes on either refusal.
         persona_prompt = None
-        persona_name = data.get("persona")
-        if persona_name is not None and str(persona_name).strip():
-            if not isinstance(persona_name, str):
+        persona_name = None
+        raw_persona = data.get("persona")
+        if raw_persona is not None and str(raw_persona).strip():
+            if not isinstance(raw_persona, str):
                 self.send_json({"ok": False, "error": "persona must be a string", "retryable": False}, 400); return
+            if len(raw_persona) > persona_system.MAX_PERSONA_NAME_CHARS:
+                self.send_json({"ok": False, "error": f"persona name too long (max {persona_system.MAX_PERSONA_NAME_CHARS} characters)", "retryable": False}, 400); return
             try:
-                persona_prompt = persona_system.build_agent_system_prompt(persona_name)
+                persona_name, persona_prompt = persona_system.build_agent_system_prompt(raw_persona)
             except ValueError as exc:
                 self.send_json({"ok": False, "error": str(exc), "retryable": False}, 400); return
-            except FileNotFoundError:
+            except persona_system.PersonaRegistryError:
                 self.send_json({"ok": False, "error": "Persona registry unavailable", "retryable": False}, 500); return
 
         selected = resolve_model_id(self, data.get("model"))
@@ -1736,8 +1740,17 @@ class Handler(BaseHTTPRequestHandler):
             {"role": m["role"], "content": m["content"]} for m in history]
         if persona_prompt:
             # Persona rides as a second system message (same pattern as
-            # skills): identity/memory prompt stays primary.
+            # skills): identity/memory prompt stays primary. Audit it:
+            # every persona-colored turn is receipted by CANONICAL name
+            # (registry key), with the model that answered and the
+            # session identity — never the raw client string, so the
+            # trail cannot be spoofed with case/whitespace variants.
             llm_messages.insert(1, {"role": "system", "content": persona_prompt})
+            receipt("persona_chat",
+                    {"persona": persona_name,
+                     "model": f"{pid}:{model}",
+                     "session_id": sid,
+                     "approver": _approver_identity(self)}, True)
 
         # --- Skill invocation: /skill <slug> loads an installed skill ---
         # Also accepts an explicit "skill" field in the chat payload.
@@ -2169,7 +2182,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/personas":
             try:
                 self.send_json(persona_system.roster())
-            except FileNotFoundError:
+            except persona_system.PersonaRegistryError:
                 self.send_json({"ok": False, "error": "Persona registry unavailable"}, 500)
             return
         if self.path == "/api/bots/staged":

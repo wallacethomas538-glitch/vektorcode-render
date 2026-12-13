@@ -2273,6 +2273,18 @@ def _risk_num(bot):
     return {"low": 2, "medium": 4, "high": 7}.get(bot.risk, 3)
 
 
+def _result_summary(result):
+    """One-line, redacted, capped summary of a bot result for receipts
+    and the chat UI. Returns "" when there is no usable summary —
+    callers must not invent one."""
+    if not isinstance(result, dict):
+        return ""
+    summary = result.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        return ""
+    return sanitize_output(redact(summary), 300)
+
+
 def _execute(task, bot, params, route, gate, *, approved, approver,
              sink, store=None, memory=None, cascade=None,
              mcp_caller=None, sandbox_root=None, antivirus=None,
@@ -2296,16 +2308,19 @@ def _execute(task, bot, params, route, gate, *, approved, approver,
                   "summary": redact(f"{type(exc).__name__}: {exc}")[:300]}
     if isinstance(result.get("summary"), str):
         result["summary"] = sanitize_output(result["summary"])
+    result_summary = _result_summary(result)
     rid = sink("bot_dispatch",
                _redact_detail({"bot": bot.id, "route": route,
                                "status": result.get("status"),
+                               "result_summary": result_summary,
                                "task": str(task)[:200],
                                "approver": approver if approved else None}),
                bot.risk == "high", approved)
     receipts = [rid] + [r for r in ctx.receipt_ids if r != rid]
     return {"status": result.get("status", "completed"), "bot": bot.id,
             "bot_name": bot.name, "route": route, "gate": gate,
-            "result": result, "receipts": receipts, "executed": True,
+            "result": result, "result_summary": result_summary,
+            "receipts": receipts, "executed": True,
             "approved": approved,
             "approver": approver if approved else None}
 
