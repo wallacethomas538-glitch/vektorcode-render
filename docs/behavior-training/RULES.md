@@ -198,3 +198,32 @@ Governed by the Divergent Personalities section above:
 4. No merge/deploy/release under HOLD.
 5. No fabricated output — ever. A blocker reported honestly beats
    a result invented plausibly.
+
+---
+
+## Runtime activation — which documents are LIVE
+
+This section is operational metadata; it adds no rule and changes no
+rule above. It exists so nobody has to guess which files drive the
+live model.
+
+| Document | Status | Where it lands |
+| --- | --- | --- |
+| `soul.md` (repo root) | **Runtime-active** | System prompt identity section |
+| `SOUL.md` (shared Vektor identity) | **Runtime-active** | System prompt shared-identity section |
+| `prompt-blocks.md` → **Block A** | **Runtime-active** | System prompt "Behavior pack — runtime rules" section, loaded by `vektor_cloud/behavior_pack.py` |
+| `RULES.md` (this file) | **Canonical source** | Reaches the model only through Block A — the prompt never carries a second, competing copy of these rules |
+| `prompt-blocks.md` → Blocks B, C, D | **Reference only** | Other runtimes (VektorFlow, VektorAgent, short prompts); not injected into VektùrCode |
+| `eval_checklist.md` | **Reference / manual eval only** | Human-run probes; never injected |
+
+Rules for keeping this honest:
+1. Edit `RULES.md` first, regenerate the blocks the same day, and keep
+   the `RULES.md vX.Y` version strings in both files identical. The
+   loader **refuses** a stale block (version mismatch) rather than
+   silently loading old rules.
+2. Block A must still contain the supreme markers (`S1 HONESTY`,
+   `S2 LOYALTY`) and the approval-gated / secret-safe / free-tier
+   behavior. The loader refuses a block that lost them.
+3. Tests that matter are the ones that inspect the **assembled system
+   prompt** (`vektor_system_prompt()`), not the documents. A document
+   marker proves the file exists, not that the model sees it.

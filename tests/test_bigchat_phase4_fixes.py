@@ -25,7 +25,10 @@ def chat_env(monkeypatch, tmp_path):
     monkeypatch.setenv("GROQ_KEYS", "k-test")
     monkeypatch.setitem(app.KEY_POOLS, "groq", ["k-test"])
     monkeypatch.setitem(app.KEY_INDEX, "groq", 0)
-    return tmp_path
+    from tests._containment_fake import install
+    restore = install(app)
+    yield tmp_path
+    restore()
 
 
 def make_handler(body):
@@ -106,6 +109,10 @@ def test_shell_failure_http_and_receipt_no_secret(chat_env, monkeypatch):
     class Exploding:
         def __init__(self, root):
             pass
+
+        def containment_status(self, refresh=False):
+            return {"available": True, "reason": "test double",
+                    "backend": "test", "checks": {}}
 
         def run(self, c, timeout=300):
             raise OSError(f"boom {FAKE}")

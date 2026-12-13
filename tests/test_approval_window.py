@@ -7,6 +7,7 @@ executes live and returns real output -> receipts record approver.
 Deny, replay, expiry, unauthenticated, altered-command, and
 client-supplied approval claims are all refused.
 """
+import hashlib
 import json
 import os
 import tempfile
@@ -46,6 +47,8 @@ class ApprovalWindowTest(unittest.TestCase):
         os.environ["VEKTORCODE_TOOL_PASSWORD"] = "test-owner-password"
         app.DB = Path(cls.tmp.name) / "test.db"
         app.VEKTOR_STATE = Path(cls.tmp.name) / "state"
+        from tests._containment_fake import install
+        cls._restore_sandbox = install(app)
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever,
@@ -61,6 +64,7 @@ class ApprovalWindowTest(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join(timeout=5)
+        cls._restore_sandbox()
         app.DB, app.VEKTOR_STATE = cls.old_db, cls.old_state
         if cls.old_pw is None:
             os.environ.pop("VEKTORCODE_TOOL_PASSWORD", None)
@@ -102,7 +106,13 @@ class ApprovalWindowTest(unittest.TestCase):
         self.assertEqual(body["count"], 2)
         shell = [i for i in body["pending"] if i["kind"] == "shell"][0]
         self.assertEqual(shell["id"], aid)
-        self.assertEqual(shell["command"], "echo exact-token-123")
+        # F1: value-shaped tokens are masked in the approval feed; the
+        # raw command's hash keeps the binding exact.
+        self.assertEqual(shell["command"], "echo [REDACTED]")
+        self.assertTrue(shell["command_redacted"])
+        self.assertEqual(
+            shell["command_sha256"],
+            hashlib.sha256(b"echo exact-token-123").hexdigest())
         self.assertTrue(shell["fingerprint"])
         self.assertIn("run_shell", shell["staged_by"])
         self.assertGreater(shell["expires_in_s"], 0)
@@ -120,7 +130,15 @@ class ApprovalWindowTest(unittest.TestCase):
         self.assertEqual(status, 200, body)
         self.assertTrue(body["executed"])
         self.assertEqual(body["returncode"], 0)
-        self.assertIn("live-token-456", body["stdout"])
+        # F1: stdout passes the safe-output policy — the command's own
+        # tokens never come back out, so the value is masked, not shown.
+        self.assertNotIn("live-token-456", body["stdout"])
+        self.assertIn("[REDACTED]", body["stdout"])
+        self.assertEqual(body["command"], "echo [REDACTED]")
+        self.assertTrue(body["command_redacted"])
+        self.assertEqual(
+            body["command_sha256"],
+            hashlib.sha256(b"echo live-token-456").hexdigest())
         # Approver is the session identity, never the forged field.
         self.assertTrue(body["approver"].startswith("vc-auth:"))
         self.assertNotIn("forged", body["approver"])
@@ -241,6 +259,10 @@ class ApprovalWindowTest(unittest.TestCase):
             def __init__(self, root):
                 self.root = root
 
+            def containment_status(self, refresh=False):
+                return {"available": True, "reason": "test double",
+                        "backend": "test", "checks": {}}
+
             def run(self, cmd, timeout=300):
                 raise RuntimeError(
                     "launcher exploded token=sk-secretvalue123")
@@ -300,6 +322,10 @@ class ApprovalWindowTest(unittest.TestCase):
         class ExplodingSandbox:
             def __init__(self, root):
                 self.root = root
+
+            def containment_status(self, refresh=False):
+                return {"available": True, "reason": "test double",
+                        "backend": "test", "checks": {}}
 
             def run(self, cmd, timeout=300):
                 raise OSError("launcher missing")

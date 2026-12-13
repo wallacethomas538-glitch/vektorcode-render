@@ -36,6 +36,8 @@ class ShellToolTest(unittest.TestCase):
         cls.old_db, cls.old_state = app.DB, app.VEKTOR_STATE
         app.DB = Path(cls.tmp.name) / "test.db"
         app.VEKTOR_STATE = Path(cls.tmp.name) / "state"
+        from tests._containment_fake import install
+        cls._restore_sandbox = install(app)
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever,
@@ -47,6 +49,7 @@ class ShellToolTest(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join(timeout=5)
+        cls._restore_sandbox()
         app.DB, app.VEKTOR_STATE = cls.old_db, cls.old_state
         cls.tmp.cleanup()
 
