@@ -508,7 +508,16 @@ def test_cascade_bot_uses_free_cascade_with_bot_prompt():
     assert "DaVinci" in cascade.prompts[0]
 
 
-def test_verdict_runs_real_tests(tmp_path):
+def test_verdict_runs_real_tests(tmp_path, monkeypatch):
+    from tests._containment_fake import install
+    from vektor_cloud import bots as _bots
+    restore = install(_bots)
+    try:
+        _verdict_body(tmp_path, fake_sink_factory)
+    finally:
+        restore()
+
+def _verdict_body(tmp_path, fake_sink_factory):
     sink, _ = fake_sink_factory()
     (tmp_path / "test_ok.py").write_text(
         "def test_ok():\n    assert 1 + 1 == 2\n")
@@ -1241,7 +1250,7 @@ def test_all_27_bots_dispatch_smoke(tmp_path):
               resolver=PUBLIC_RESOLVER)
     assert len(bots.BOTS) == 27
     allowed = {"completed", "staged_for_approval", "needs_input",
-               "unavailable", "denied", "failed"}
+               "unavailable", "denied", "failed", "blocked"}
     for bot_id in sorted(bots.BOTS):
         result = bots.dispatch("smoke", bot_id=bot_id,
                                params={"path": str(tmp_path)}, **kw)
@@ -1253,3 +1262,132 @@ def test_all_27_bots_dispatch_smoke(tmp_path):
             assert result["executed"] is False, bot_id
         else:
             assert result["executed"] is True, bot_id
+
+
+# --- Phase 4 P2: real bot result in receipts (escaped/capped shape) ----------
+
+def test_approved_bot_result_summary_in_return_and_receipt(monkeypatch):
+    """P2: after an Approval Window approve tap executes a bot, the
+    REAL result summary (what the UI shows in chat) rides in the
+    execute return AND in the bot_dispatch receipt — redacted and
+    capped at 300 chars server-side, so the browser never has to
+    trust raw bot output. Markup stays inert text (the UI renders
+    it via textContent/esc), and secrets never reach the receipt."""
+    sink, calls = fake_sink_factory()
+    secret = "sk-live-FAKESECRET1234567890"
+
+    class SpyRunner:
+        def run(self, host, checks=()):
+            return {"status": "completed", "report_id": "r1",
+                    "results": [{"findings": [
+                        {"check": "tls", "severity": "info",
+                         "message": ("<script>alert(1)</script> "
+                                     + "x" * 1000 + " " + secret)}]}],
+                    "errors": []}
+
+    monkeypatch.setattr(bots, "FangsRunner", SpyRunner)
+    staged = bots.dispatch("run FANGS tls checks on gojojoes.com",
+                           receipt_sink=sink)
+    assert staged["status"] == "staged_for_approval"
+    result = bots.approve_staged(staged["staged_id"], TEST_APPROVER,
+                                 receipt_sink=sink)
+    assert result["executed"] is True
+
+    # Return shape the chat UI consumes.
+    summary = result["result_summary"]
+    assert summary, result
+    assert len(summary) <= 300
+    assert secret not in summary  # redacted server-side
+
+    # Receipt shape the receipts feed renders.
+    dispatch_receipts = [c for c in calls if c["action"] == "bot_dispatch"]
+    assert dispatch_receipts
+    detail = dispatch_receipts[-1]["detail"]
+    assert detail["result_summary"] == summary
+    assert detail["approver"] == TEST_APPROVER
+    assert secret not in json.dumps(detail)
+
+
+def test_bot_without_summary_gets_empty_never_invented(monkeypatch):
+    """Honest fallback: a bot result with no usable summary yields an
+    empty result_summary (UI falls back to status) — never a
+    fabricated line like 'done'. And a bot that DOES summarize (even
+    '0 findings') surfaces that real line, capped."""
+    assert bots._result_summary({}) == ""
+    assert bots._result_summary({"summary": "   "}) == ""
+    assert bots._result_summary(None) == ""
+    assert bots._result_summary({"summary": 42}) == ""
+
+    sink, _ = fake_sink_factory()
+
+    class SpyRunner:
+        def run(self, host, checks=()):
+            return {"status": "completed", "results": [], "errors": []}
+
+    monkeypatch.setattr(bots, "FangsRunner", SpyRunner)
+    staged = bots.dispatch("run FANGS tls checks on gojojoes.com",
+                           receipt_sink=sink)
+    result = bots.approve_staged(staged["staged_id"], TEST_APPROVER,
+                                 receipt_sink=sink)
+    assert result["executed"] is True
+    # FANGS always builds a real summary from its findings — surface
+    # it verbatim (capped), including an honest '0 findings'.
+    assert "0 findings" in result["result_summary"]
+    assert len(result["result_summary"]) <= 300
+
+
+def test_approved_bot_result_detail_carries_real_findings(monkeypatch):
+    """Wallace/Big Chat: the approval response must show the REAL
+    execution result, not only status/summary. result_detail carries
+    the bot's actual finding lines (redacted, capped 1200) in the
+    execute return AND the bot_dispatch receipt — the surfaces the
+    chat UI and receipts feed render."""
+    sink, calls = fake_sink_factory()
+    secret = "sk-live-FAKESECRET1234567890"
+    token = "REAL-FINDING-TOKEN-7788"
+
+    class SpyRunner:
+        def run(self, host, checks=()):
+            return {"status": "completed", "report_id": "r9",
+                    "results": [{"findings": [
+                        {"check": "tls", "severity": "high",
+                         "message": f"{token} cert expired " + "x" * 2000
+                                    + " " + secret},
+                        {"check": "headers", "severity": "info",
+                         "message": "missing HSTS header"},
+                    ]}], "errors": []}
+
+    monkeypatch.setattr(bots, "FangsRunner", SpyRunner)
+    staged = bots.dispatch("run FANGS tls checks on gojojoes.com",
+                           receipt_sink=sink)
+    assert staged["status"] == "staged_for_approval"
+    result = bots.approve_staged(staged["staged_id"], TEST_APPROVER,
+                                 receipt_sink=sink)
+    assert result["executed"] is True
+
+    detail_text = result["result_detail"]
+    assert token in detail_text            # real finding, not status
+    assert "missing HSTS header" in detail_text
+    assert "high" in detail_text and "tls" in detail_text
+    assert len(detail_text) <= bots.RESULT_DETAIL_MAX_CHARS
+    assert secret not in detail_text       # redacted server-side
+
+    dispatch_receipts = [c for c in calls if c["action"] == "bot_dispatch"]
+    assert dispatch_receipts
+    receipt_detail = dispatch_receipts[-1]["detail"]
+    assert receipt_detail["result_detail"] == detail_text
+    assert receipt_detail["approver"] == TEST_APPROVER
+    assert secret not in json.dumps(receipt_detail)
+
+
+def test_result_detail_empty_when_bot_produces_none():
+    """No detail payload -> empty string (UI shows status/summary
+    only); never invented detail. Non-dict results stay empty."""
+    assert bots._result_detail(None) == ""
+    assert bots._result_detail({}) == ""
+    assert bots._result_detail({"status": "completed", "summary": "x"}) == ""
+    assert bots._result_detail({"findings": []}) == ""
+    out = bots._result_detail(
+        {"findings": [{"check": "tls", "severity": "low",
+                       "message": "y" * 5000}]})
+    assert 0 < len(out) <= bots.RESULT_DETAIL_MAX_CHARS

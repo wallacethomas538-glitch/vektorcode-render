@@ -628,6 +628,140 @@ def _remove_staging(stage_fd, stage_name, dest_dir_fd, unlink_content,
     return "; ".join(problems) if problems else None
 
 
+def _verify_rollback(stage_fd, dest_dir_fd, dest_name, held,
+                     rollback_error):
+    """Check the filesystem state AFTER an attempted rollback (F3).
+
+    The safety question is about the DESTINATION, because that is the
+    file the rest of the system will trust: after the rollback the
+    destination must either not resolve at all, or resolve to the
+    verified held inode (fully restored). Anything else — a substitute
+    still sitting at the destination, or an unreadable path — means the
+    state is UNSAFE and must be reported as such, never as "rolled
+    back".
+
+    Success ALSO requires the staging name to point at the verified
+    held inode (Big Chat P2): a substitute moved back into staging
+    means restoration was NOT verified, even if destination is clear.
+    """
+    evidence = {"rollback_error":
+                None if rollback_error is None else repr(rollback_error)}
+    try:
+        dest = os.stat(dest_name, dir_fd=dest_dir_fd,
+                       follow_symlinks=False)
+    except FileNotFoundError:
+        evidence["destination"] = None
+        verified = True
+    except OSError as exc:
+        evidence["destination"] = f"unreadable: {exc}"
+        verified = False
+    else:
+        same = ((dest.st_dev, dest.st_ino) == (held.st_dev, held.st_ino))
+        evidence["destination"] = {"dev": dest.st_dev,
+                                   "ino": dest.st_ino,
+                                   "matches_verified_inode": same}
+        verified = same
+    try:
+        named = os.stat(_STAGED_NAME, dir_fd=stage_fd,
+                        follow_symlinks=False)
+    except OSError as exc:
+        evidence["staged"] = f"unreadable: {exc}"
+        staged_ok = False
+    else:
+        staged_ok = ((named.st_dev, named.st_ino)
+                     == (held.st_dev, held.st_ino))
+        evidence["staged"] = {
+            "dev": named.st_dev, "ino": named.st_ino,
+            "matches_verified_inode": staged_ok}
+    evidence["destination_verified"] = verified
+    evidence["staged_verified"] = staged_ok
+    return verified and staged_ok, evidence
+
+
+def _place_via_renameat2_checked(dfd, stage_fd, dest_dir_fd, dest_name):
+    """Name-based fallback placement, fail-closed (Big Chat Phase 4 P1).
+
+    renameat2 looks the staged file up by name, so it is only allowed
+    when the staging directory is verified private AT PLACEMENT TIME:
+    a directory, owned by this process's euid, mode exactly 0700.
+    Under the module threat model (UID is the isolation boundary) a
+    different-UID writer cannot create/rename/substitute entries
+    inside such a directory, so the name cannot be swapped by an
+    untrusted concurrent process between the identity check and the
+    rename. If privacy cannot be verified, placement refuses and
+    nothing is placed. The staged name must also still name the
+    exact held inode before the rename, and the destination must
+    name that same inode after it; a post-rename mismatch (which
+    would mean the staging privacy assumption was violated) rolls
+    the entry back into staging and raises instead of leaving a
+    substitute at the destination.
+    """
+    stage_st = os.fstat(stage_fd)
+    if (not statmod.S_ISDIR(stage_st.st_mode)
+            or stage_st.st_uid != os.geteuid()
+            or statmod.S_IMODE(stage_st.st_mode) != 0o700):
+        raise PermissionError(
+            "staging directory is not verified private "
+            "(0700, owned by this process); refusing name-based "
+            "placement, nothing placed")
+    held = os.fstat(dfd)
+    named = os.stat(_STAGED_NAME, dir_fd=stage_fd,
+                    follow_symlinks=False)
+    if (held.st_nlink < 1
+            or not statmod.S_ISREG(named.st_mode)
+            or (named.st_dev, named.st_ino)
+               != (held.st_dev, held.st_ino)):
+        raise FileNotFoundError(
+            "staged name no longer names the verified inode; "
+            "refusing placement, nothing placed")
+    _renameat2_noreplace(stage_fd, _STAGED_NAME,
+                         dest_dir_fd, dest_name)
+    try:
+        placed = os.stat(dest_name, dir_fd=dest_dir_fd,
+                         follow_symlinks=False)
+    except FileNotFoundError:
+        # The rename reported success but the name does not resolve:
+        # the destination state cannot be verified. Unsafe, not clean.
+        raise PlacementStateUnverified(
+            "rename reported success but the destination does not "
+            "resolve; placement state is unsafe",
+            {"destination": None, "destination_verified": False})
+    except OSError as exc:
+        raise PlacementStateUnverified(
+            f"destination state cannot be read after placement ({exc}); "
+            "placement state is unsafe",
+            {"destination": f"unreadable: {exc}",
+             "destination_verified": False})
+    if (placed.st_dev, placed.st_ino) != (held.st_dev, held.st_ino):
+        # Substitute reached the destination: roll it back into
+        # staging (name is free after the rename) and fail closed.
+        # Phase 4 F3: the rollback is VERIFIED. An OSError here used
+        # to be swallowed, so a failed rollback was still reported as
+        # "refused and rolled back" — a claim the filesystem did not
+        # support. Now the final destination state is checked: only a
+        # destination that no longer resolves AND a staging name that
+        # names the verified inode again may be reported as rolled
+        # back. Anything else raises PlacementStateUnverified with the
+        # observed state attached as evidence.
+        rollback_error = None
+        try:
+            _renameat2_noreplace(dest_dir_fd, dest_name,
+                                 stage_fd, _STAGED_NAME)
+        except OSError as exc:
+            rollback_error = exc
+        verified, evidence = _verify_rollback(
+            stage_fd, dest_dir_fd, dest_name, held, rollback_error)
+        if not verified:
+            raise PlacementStateUnverified(
+                "placed entry is not the verified inode and the "
+                "rollback could NOT be verified — the destination may "
+                "still hold a substitute; state is unsafe", evidence)
+        raise PermissionError(
+            "placed entry is not the verified inode; placement "
+            "refused and rollback verified (destination clear, "
+            "staging holds the verified inode)")
+
+
 def _place_staged(dfd, stage_fd, dest_dir_fd, dest_name):
     """Atomically place the verified staged file at its
     destination name (round 2.12, rewritten round 2.13,
@@ -656,13 +790,17 @@ def _place_staged(dfd, stage_fd, dest_dir_fd, dest_name):
     Fallback: when linkat is genuinely unavailable on the
     platform (non-Linux, unknown architecture, ENOSYS,
     EOPNOTSUPP), renameat2(RENAME_NOREPLACE) from the staging
-    directory — atomic, refuses an existing destination. ON
-    SUCH SYSTEMS PLACEMENT IS NAME-BASED: a substitute planted
-    at the staging name after verification could be placed
-    instead of the verified copy. That is the documented
-    limitation of the fallback; it applies only where linkat
-    cannot exist. If renameat2 is also unavailable, placement
-    fails closed (Renameat2UnavailableError propagates).
+    directory — atomic, refuses an existing destination —
+    ONLY through _place_via_renameat2_checked(): the staging
+    directory must verify private at placement time (0700,
+    this euid), the staged name must still name the held
+    inode, and the placed destination must name that same
+    inode or it is rolled back and placement fails. A
+    different-UID writer cannot substitute inside a verified
+    0700 staging directory (UID isolation boundary); if
+    privacy cannot be verified, nothing is placed. If
+    renameat2 is also unavailable, placement fails closed
+    (Renameat2UnavailableError propagates).
 
     Returns "linkat" or "renameat2". Raises FileExistsError
     when the destination already exists (atomic refusal —
@@ -673,8 +811,36 @@ def _place_staged(dfd, stage_fd, dest_dir_fd, dest_name):
         _linkat_empty_path(dfd, dest_dir_fd, dest_name)
         return "linkat"
     except LinkatUnavailableError:
-        _renameat2_noreplace(stage_fd, _STAGED_NAME,
-                             dest_dir_fd, dest_name)
+        _place_via_renameat2_checked(dfd, stage_fd, dest_dir_fd,
+                                     dest_name)
+        return "renameat2"
+    except FileNotFoundError:
+        # ENOENT from linkat(AT_EMPTY_PATH) has two meanings:
+        #  (a) the staged inode lost its only directory entry
+        #      (nlink == 0) — a substitute replaced the staging
+        #      name after verification; FAIL CLOSED, place nothing.
+        #  (b) this kernel/sandbox cannot link by descriptor at
+        #      all (observed under proot: ENOENT even with
+        #      nlink == 1) while name-based renameat2 works.
+        # Distinguish them by re-validating the held descriptor
+        # against the staging name: fall back ONLY when the name
+        # still names the exact verified inode (dev+ino match,
+        # regular file, nlink >= 1). Any doubt re-raises ENOENT —
+        # the renameat2 fallback is never allowed to place a
+        # substitute (round 2.13 T24a/T24b fail-closed contract).
+        try:
+            held = os.fstat(dfd)
+            named = os.stat(_STAGED_NAME, dir_fd=stage_fd,
+                            follow_symlinks=False)
+        except OSError:
+            raise
+        if (held.st_nlink < 1
+                or not statmod.S_ISREG(named.st_mode)
+                or (named.st_dev, named.st_ino)
+                   != (held.st_dev, held.st_ino)):
+            raise
+        _place_via_renameat2_checked(dfd, stage_fd, dest_dir_fd,
+                                     dest_name)
         return "renameat2"
 
 
@@ -1059,6 +1225,26 @@ _RENAMEAT2_NR = {
     "aarch64": 276,
 }
 _RENAME_NOREPLACE = 0x1
+
+
+class PlacementStateUnverified(PermissionError):
+    """Placement was refused but the filesystem could not be verified
+    clean (Phase 4 F3, Big Chat 2026-12-13).
+
+    Raised when a substitute reached the destination and the rollback
+    back into staging could not be confirmed — a failed rename, an
+    unreadable path, or a staging name that no longer names the
+    verified inode. ``evidence`` carries the observed state (rollback
+    error, destination dev/ino, staging dev/ino) so the failure can be
+    investigated instead of guessed at. Callers must treat this as an
+    UNSAFE state: nothing may be reported as restored or rolled back.
+    Subclasses PermissionError so existing fail-closed handlers still
+    catch it.
+    """
+
+    def __init__(self, message, evidence=None):
+        super().__init__(message)
+        self.evidence = evidence or {}
 
 
 class Renameat2UnavailableError(OSError):

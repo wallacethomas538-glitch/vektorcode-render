@@ -61,6 +61,28 @@ def load_registry(config_path: str | Path = DEFAULT_CONFIG_PATH) -> dict[str, An
             raise PersonaRegistryError(
                 f"Persona registry at {path} has a malformed entry "
                 f"for persona {name!r}")
+        if "role" in meta and not isinstance(meta["role"], str):
+            raise PersonaRegistryError(
+                f"Persona registry at {path} has a malformed entry "
+                f"for persona {name!r}")
+    baseline = registry.get("brand_baseline", {})
+    if not isinstance(baseline, dict):
+        raise PersonaRegistryError(
+            f"Persona registry at {path} has a malformed "
+            f"'brand_baseline' section")
+    for field in ("operational_mandates", "core_suite"):
+        value = baseline.get(field, [])
+        if (not isinstance(value, list)
+                or not all(isinstance(item, str) for item in value)):
+            raise PersonaRegistryError(
+                f"Persona registry at {path} has a malformed "
+                f"'brand_baseline.{field}' section "
+                f"(must be a list of strings)")
+    for field in ("company", "founder", "flagship_platform", "domain"):
+        if field in baseline and not isinstance(baseline[field], str):
+            raise PersonaRegistryError(
+                f"Persona registry at {path} has a malformed "
+                f"'brand_baseline.{field}' section (must be a string)")
     return registry
 
 

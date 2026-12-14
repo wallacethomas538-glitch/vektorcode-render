@@ -13,6 +13,8 @@ from vektor_cloud import personas as persona_system
 from vektor_cloud import composio_mcp, mcp_client
 from vektor_cloud.aegis import aegis_gate
 from vektor_cloud.sandbox import DEFAULT_TIMEOUT as SANDBOX_TIMEOUT, Sandbox
+from vektor_cloud.receipts import redact as _redact_secret_text
+from vektor_cloud import behavior_pack, secretsafe
 from vektor_cloud.skills import (discover_skills, format_skill_for_prompt,
                                  load_skill, load_skill_reference)
 from vektor_cloud.egress import (EgressBlocked, guard_url, load_mcp_hosts,
@@ -355,23 +357,34 @@ WEB_TOOL_SCHEMAS = [
 # cwd inside the sandbox work dir and a scrubbed environment (no key
 # material — see vektor_cloud/sandbox.py). NOTHING runs without a
 # per-command approval from Wallace: the first call only STAGES the
-# command and returns an approval_id; the command runs only after
-# Wallace approves that exact command via POST /api/shell/approve,
-# and only when the model re-issues the call with the matching
-# approval_id. Approval is single-use and expires after 10 minutes.
-# Honest limit: Sandbox.run is not a chroot — the jail covers cwd and
-# the file helpers, but a shell command can name absolute paths
-# outside the work dir. The approval gate (Wallace sees the exact
-# command) is the control for that; do not claim stronger confinement.
+# command and returns an approval_id; the command runs only when
+# Wallace approves that exact command in the Approval Window
+# (POST /api/shell/approve), which consumes the approval and
+# executes live, server-side. Approval is single-use and expires
+# after 10 minutes.
+# Honest limit (Phase 4 F2, 2026-12-13): Sandbox.run only executes
+# inside a VERIFIED Linux namespace jail (private mount + network
+# namespace, tmpfs root, chroot, system dirs read-only, workspace at
+# /work, no /proc, no route out). The boundary is proved at runtime by
+# a canary probe, not assumed; if the host cannot establish it (e.g.
+# Render's unprivileged runtime), shell execution is disabled and the
+# approval path returns a sanitized 503. What is NOT provided: the
+# child keeps the server UID (no privilege drop), and there is no
+# seccomp/cgroup; "cannot read host files" rests on chroot + mount
+# namespace, and "no network" on the empty new netns. See
+# vektor_cloud/containment.py and the Phase 4 remediation report.
 SHELL_TOOL_SCHEMA = {"type": "function", "function": {
     "name": "run_shell",
-    "description": ("Run one shell command inside the sandbox work "
-                    "directory (cwd is jailed, environment scrubbed of "
-                    "keys/secrets). Requires Wallace's approval: the "
+    "description": ("Run one shell command inside a verified sandbox "
+                    "jail (private mount+network namespace, workspace "
+                    "only, environment scrubbed of keys/secrets, no "
+                    "network egress). Requires Wallace's approval: the "
                     "first call only STAGES the command and returns an "
                     "approval_id — nothing runs until he approves that "
-                    "exact command, then call again with approval_id. "
-                    "Approval is single-use and expires after 10 minutes."),
+                    "exact command in his Approval Window, which runs "
+                    "it live. Approval is single-use and expires after "
+                    "10 minutes. If the jail cannot be verified, shell "
+                    "execution is disabled."),
     "parameters": {"type": "object", "properties": {
         "command": {"type": "string",
                     "description": "Shell command to run, 1-2000 characters"},
@@ -480,6 +493,9 @@ def _consume_shell_approval(approval_id: str, command: str,
         if ap is None:
             return ("Unknown approval_id; stage the command again "
                     "without approval_id")
+        if ap["command"] != command or ap["session_id"] != (sid or ""):
+            return ("approval_id does not match this exact "
+                    "command/session")
         if ap["used"]:
             return ("Approval already used (single-use); stage the "
                     "command again")
@@ -489,9 +505,6 @@ def _consume_shell_approval(approval_id: str, command: str,
         if not ap["approved"]:
             return ("Command not yet approved by Wallace; approve via "
                     "POST /api/shell/approve, then call again")
-        if ap["command"] != command or ap["session_id"] != (sid or ""):
-            return ("approval_id does not match this exact "
-                    "command/session")
         count = _SHELL_CALL_COUNTS.get(sid or "", 0)
         if count >= SHELL_CALL_CAP_PER_SESSION:
             return ("Shell call cap reached for this session "
@@ -499,6 +512,43 @@ def _consume_shell_approval(approval_id: str, command: str,
         ap["used"] = True
         _SHELL_CALL_COUNTS[sid or ""] = count + 1
         return None
+
+
+def _shell_fingerprint(command: str, session_id: str) -> str:
+    """sha256 binding the exact staged command + session. Any
+    alteration of the staged record changes the fingerprint."""
+    canonical = json.dumps(
+        {"command": command, "session_id": session_id or ""},
+        sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _shell_pending_items(now=None):
+    """Pending staged shell commands for the Approval Window, with
+    the exact command and binding detail Wallace approves against."""
+    now = time.time() if now is None else now
+    with _SHELL_APPROVALS_LOCK:
+        items = [(aid, dict(ap)) for aid, ap in _SHELL_APPROVALS.items()]
+    pending = []
+    for aid, ap in items:
+        if ap["used"] or now > ap["expires"]:
+            continue
+        echo = _shell_echo(ap["command"])
+        pending.append({
+            "kind": "shell", "id": aid, "approval_id": aid,
+            **echo, "session_id": ap["session_id"],
+            "fingerprint": ap.get("fingerprint") or _shell_fingerprint(
+                ap["command"], ap["session_id"]),
+            "staged_by": ap.get("staged_by")
+                         or "model run_shell · session %s"
+                            % (ap["session_id"] or "(none)"),
+            "created": ap.get("created"),
+            "expires": ap["expires"],
+            "expires_in_s": max(0, int(ap["expires"] - now)),
+            "approved": ap["approved"],
+            "approver": ap.get("approver")})
+    pending.sort(key=lambda item: item["created"] or 0)
+    return pending
 # A model can emit tool_calls for any name, so write-capable names are
 # refused before any network call. Substrings, uppercased. The Composio
 # meta-tools are exempt: they are the sanctioned discovery path when
@@ -880,6 +930,22 @@ def load_db_memories():
         return []
 
 
+def _behavior_pack_section():
+    """F6-A: the runtime behavior rules as one prompt section.
+
+    Loaded from prompt-blocks.md Block A (generated from RULES.md), so
+    the live prompt — not just the docs — carries S1/S2 and the
+    approval / secret / free-tier rules. A broken or stale pack
+    degrades with a visible marker; it never silently pretends the
+    rules loaded.
+    """
+    try:
+        block = behavior_pack.runtime_block()
+    except behavior_pack.BehaviorPackError as exc:
+        block = "# Behavior pack\nNOT LOADED: " + str(exc)[:200]
+    return "# Behavior pack — runtime rules (RULES.md)\n" + block
+
+
 def vektor_system_prompt():
     soul = read_context_file(VEKTOR_ROOT / "SOUL.md")
     # VektorCode's own soul.md ships in the repo root, so it deploys with
@@ -899,6 +965,9 @@ def vektor_system_prompt():
         parts.append(f"# VektorCode identity (soul.md)\n{code_soul}")
     if soul:
         parts.append(f"# Shared identity (SOUL.md)\n{soul}")
+    # Phase 4 F6-A: the behavior-training rules reach the model through
+    # ONE runtime block, assembled by _behavior_pack_section().
+    parts.append(_behavior_pack_section())
     if memories:
         parts.append("# Shared memory\n" + "\n\n".join(memories))
     working = load_instructions()
@@ -1050,8 +1119,56 @@ def append_shared_file(path, heading, content):
 def db():
     return sqlite_connect(DB)
 
+def _redact_receipt_value(value):
+    """Recursively redact secret-shaped strings before persistence.
+
+    Receipts are an audit trail, not a secret store: a shell command
+    (or any other detail) carrying a token/password must never land
+    in the receipts DB raw. Fingerprints/approval IDs are hex/UUID
+    shaped and survive redact() unchanged, preserving audit binding.
+    """
+    if isinstance(value, str):
+        return _redact_secret_text(value)
+    if isinstance(value, dict):
+        return {k: _redact_receipt_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_receipt_value(v) for v in value]
+    return value
+
+
+def _scrub_command_tokens(text, command):
+    """Remove literal command tokens from a derived message.
+
+    Kept as the app-level entry point (Phase 4 F1) but now delegates to
+    the one centralized policy: credential shapes AND every token of
+    the exact command, not just >= 8-char tokens, and applied to
+    success output and exception text alike (see
+    vektor_cloud/secretsafe.py).
+    """
+    return secretsafe.scrub_derived(text, command)
+
+
+def _shell_echo(command):
+    """Masked command echo + raw-command hash for responses/receipts."""
+    return secretsafe.command_echo(command)
+
+
 def receipt(action, detail, sensitive=False, approved=False):
-    return store().add_receipt(action, detail, sensitive, approved)
+    # F1: one policy for every receipt. Shell receipts carry a command
+    # and command-derived text; masking them here means a caller that
+    # forgets cannot persist a bare value. Non-shell detail is
+    # shape-redacted as before (masking arbitrary prose would corrupt
+    # the audit trail without protecting anything).
+    if isinstance(detail, dict) and "command" in detail:
+        raw_command = str(detail.get("command") or "")
+        detail = dict(detail)
+        detail.update(_shell_echo(raw_command))
+        for key in ("stdout", "stderr", "error", "detail"):
+            if isinstance(detail.get(key), str):
+                detail[key] = secretsafe.sanitize_output(
+                    detail[key], raw_command)
+    return store().add_receipt(
+        action, _redact_receipt_value(detail), sensitive, approved)
 
 
 def _reset_mcp_caches():
@@ -1295,16 +1412,35 @@ class Handler(BaseHTTPRequestHandler):
         workdir.mkdir(parents=True, exist_ok=True)
         return workdir
 
+    def _shell_containment_status(self):
+        """F2: verified containment status for the shell jail.
+
+        Shell execution is disabled unless this reports available —
+        an approval gate is not technical containment, so a sandbox
+        that cannot prove its filesystem/network boundary runs
+        nothing. The probe is cached per process (see
+        vektor_cloud/containment.py)."""
+        try:
+            return Sandbox(str(self._shell_workdir())).containment_status()
+        except Exception as exc:  # noqa: BLE001 - fail closed, never raise
+            return {"available": False,
+                    "reason": f"containment check failed: "
+                              f"{type(exc).__name__}: {exc}"[:300],
+                    "backend": None, "checks": {}}
+
     def _run_shell_tool(self, args, sid):
         """run_shell: approval-gated, sandboxed shell execution.
 
         Flow: model calls with {command} -> the command is STAGED
         (nothing runs) and an approval_id is returned. Wallace approves
-        that exact command via POST /api/shell/approve. The model then
-        re-issues the call with {command, approval_id} and it runs once
-        inside the sandbox (cwd jailed, env scrubbed, timeout + output
-        caps). Approvals are single-use, expire after 10 minutes, and
-        are bound to the exact command string and session. Every stage
+        that exact command in the Approval Window; POST
+        /api/shell/approve consumes the approval and executes live,
+        server-side, inside the sandbox (cwd jailed, env scrubbed,
+        timeout + output caps). A model re-issue with {command,
+        approval_id} before approval is refused as not yet approved;
+        after approval it is refused as already used. Approvals are
+        single-use, expire after 10 minutes, and are bound to the
+        exact command string and session by fingerprint. Every stage
         is receipted. Requires the "shell" tool enabled in Settings and
         an authenticated session when a tool password is set.
         """
@@ -1321,6 +1457,20 @@ class Handler(BaseHTTPRequestHandler):
                      "error": "command must be 1-2000 characters"},
                     "run_shell")
         command = command.strip()
+        containment = self._shell_containment_status()
+        if not containment.get("available"):
+            # F2: a shell that cannot be contained does not run. Refuse
+            # at staging, before an approval_id exists, so Wallace is
+            # never asked to approve an action the jail cannot run.
+            reason = str(containment.get("reason") or "unavailable")
+            receipt("shell_refused",
+                    {"command": command[:500],
+                     "reason": "containment unavailable",
+                     "detail": reason}, True)
+            return ({"ok": False,
+                     "error": "Shell execution is disabled: sandbox "
+                              "containment could not be verified ("
+                              + reason[:200] + ")"}, "run_shell")
         gate = aegis_gate("execute_shell", risk=4)
         if not gate.get("allowed"):
             receipt("shell_refused",
@@ -1332,21 +1482,33 @@ class Handler(BaseHTTPRequestHandler):
         approval_id = args.get("approval_id", "")
         if not isinstance(approval_id, str) or not approval_id:
             approval_id = str(uuid.uuid4())
+            now = time.time()
+            fingerprint = _shell_fingerprint(command, sid or "")
             with _SHELL_APPROVALS_LOCK:
                 _SHELL_APPROVALS[approval_id] = {
                     "command": command, "session_id": sid or "",
-                    "expires": time.time() + SHELL_APPROVAL_TTL_SECONDS,
-                    "approved": False, "used": False}
+                    "created": now,
+                    "expires": now + SHELL_APPROVAL_TTL_SECONDS,
+                    "approved": False, "used": False,
+                    "fingerprint": fingerprint,
+                    "staged_by": "model run_shell · session %s"
+                                 % (sid or "(none)"),
+                    "approver": None}
             receipt("shell_staged",
                     {"approval_id": approval_id,
-                     "command": command[:500]}, True)
+                     "command": command[:500],
+                     "fingerprint": fingerprint}, True)
             return ({"ok": False, "approval_required": True,
-                     "approval_id": approval_id, "command": command,
-                     "note": ("This command is staged, NOT run. Ask "
-                              "Wallace to approve it (POST "
-                              "/api/shell/approve with this approval_id), "
-                              "then call run_shell again with the same "
-                              "command and approval_id.")}, "run_shell")
+                     "status": "staged_for_approval",
+                     "approval_id": approval_id,
+                     "fingerprint": fingerprint,
+                     **_shell_echo(command),
+                     "note": ("This command is STAGED, NOT run, and NOT "
+                              "approved. It appears in Wallace's Approval "
+                              "Window; only his Approve tap there runs "
+                              "it (live, server-side). Do not claim it "
+                              "was approved or executed unless a receipt "
+                              "says so.")}, "run_shell")
         # F4: validate + consume atomically; the lock is released
         # before the subprocess runs, so concurrent calls cannot both
         # execute on one approval.
@@ -1358,15 +1520,54 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             timeout_s = SANDBOX_TIMEOUT
         timeout_s = max(1, min(120, timeout_s))
-        sandbox = Sandbox(str(self._shell_workdir()))
-        result = sandbox.run(["/bin/sh", "-c", command],
-                             timeout=timeout_s)
+        try:
+            sandbox = Sandbox(str(self._shell_workdir()))
+            result = sandbox.run(["/bin/sh", "-c", command],
+                                 timeout=timeout_s)
+        except Exception as exc:  # noqa: BLE001 - sandbox failure is receipted evidence
+            # The single-use approval has already been consumed above.
+            # An unexpected sandbox/launcher exception must still leave
+            # a failure receipt and a controlled tool error; it must not
+            # escape as an unhandled exception with no audit trail.
+            failure = _scrub_command_tokens(
+                _redact_secret_text(f"{type(exc).__name__}: {exc}")
+                .replace("\x1b", ""), command)[:300]
+            receipt("shell_failed",
+                    {"approval_id": approval_id,
+                     "command": command[:500],
+                     "session_id": sid or "",
+                     "error": failure}, True, True)
+            return ({"ok": False, "executed": False,
+                     "approval_id": approval_id,
+                     **_shell_echo(command),
+                     "error": "Sandbox execution failed: " + failure},
+                    "run_shell")
+        if result.get("containment_refused"):
+            # F2: the approval was consumed, then the jail could not be
+            # established. Fail closed with a sanitized audit receipt.
+            failure = secretsafe.sanitize_output(
+                result.get("containment_reason") or "unavailable", command)
+            receipt("shell_failed",
+                    {"approval_id": approval_id,
+                     "command": command[:500],
+                     "session_id": sid or "",
+                     "error": "containment unavailable: " + failure},
+                    True, True)
+            return ({"ok": False, "executed": False,
+                     "approval_id": approval_id,
+                     **_shell_echo(command),
+                     "error": "Sandbox containment unavailable; command "
+                              "not run"}, "run_shell")
         receipt("shell_executed",
                 {"command": command[:500],
                  "returncode": result["returncode"],
                  "timed_out": result["timed_out"]}, True, True)
         return ({"ok": True, "returncode": result["returncode"],
-                 "stdout": result["stdout"], "stderr": result["stderr"],
+                 "stdout": secretsafe.sanitize_output(
+                     result["stdout"], command),
+                 "stderr": secretsafe.sanitize_output(
+                     result["stderr"], command),
+                 **_shell_echo(command),
                  "timed_out": result["timed_out"]}, "run_shell")
 
     def _run_tool_call(self, name, args, sid):
@@ -1624,12 +1825,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _finish_stream(self, sid, provider, model, message, tools_used, started,
-                       bot_dispatch=None):
+                       bot_dispatch=None, persona_audit=None):
         """Persist the streamed reply, log the receipt, emit the done event."""
         latency = round((time.time() - started) * 1000)
         store().add_message(sid, "assistant", message, model, provider)
         receipt("vektor_chat", {"provider": provider, "model": model,
                                 "latency_ms": latency, "stream": True})
+        if persona_audit:
+            receipt("persona_chat",
+                    {**persona_audit,
+                     "model": f"{persona_audit.get('provider_id', provider)}:{model}",
+                     "status": "completed"}, True)
         self._sse({"type": "done", "ok": True, "message": message,
                    "model": model, "provider": provider,
                    "latency_ms": latency, "session_id": sid,
@@ -1655,6 +1861,7 @@ class Handler(BaseHTTPRequestHandler):
         # registry is a clean 500. Nothing executes on either refusal.
         persona_prompt = None
         persona_name = None
+        persona_audit = None
         raw_persona = data.get("persona")
         if raw_persona is not None and str(raw_persona).strip():
             if not isinstance(raw_persona, str):
@@ -1746,11 +1953,18 @@ class Handler(BaseHTTPRequestHandler):
             # session identity — never the raw client string, so the
             # trail cannot be spoofed with case/whitespace variants.
             llm_messages.insert(1, {"role": "system", "content": persona_prompt})
-            receipt("persona_chat",
+            # Attempted only: the completed persona_chat receipt is
+            # written after a model reply actually succeeds (see
+            # _chat_once/_finish_stream), so a provider failure never
+            # leaves a success-implying audit record.
+            receipt("persona_chat_attempted",
                     {"persona": persona_name,
                      "model": f"{pid}:{model}",
                      "session_id": sid,
+                     "status": "attempted",
                      "approver": _approver_identity(self)}, True)
+            persona_audit = {"persona": persona_name, "session_id": sid,
+                             "approver": _approver_identity(self)}
 
         # --- Skill invocation: /skill <slug> loads an installed skill ---
         # Also accepts an explicit "skill" field in the chat payload.
@@ -1839,11 +2053,11 @@ class Handler(BaseHTTPRequestHandler):
                     f"approval; never claim it executed.]")})
 
         if data.get("stream"):
-            self._chat_stream(sid, candidates, llm_messages, skill_slug, bot_dispatch)
+            self._chat_stream(sid, candidates, llm_messages, skill_slug, bot_dispatch, ({**persona_audit, "provider_id": pid} if persona_audit else None))
             return
-        self._chat_once(sid, candidates, llm_messages, skill_slug, bot_dispatch)
+        self._chat_once(sid, candidates, llm_messages, skill_slug, bot_dispatch, ({**persona_audit, "provider_id": pid} if persona_audit else None))
 
-    def _chat_once(self, sid, candidates, llm_messages, skill_slug=None, bot_dispatch=None):
+    def _chat_once(self, sid, candidates, llm_messages, skill_slug=None, bot_dispatch=None, persona_audit=None):
         """Non-streaming chat: try each candidate provider in order.
 
         Within a provider, rotate through its key pool on
@@ -1877,6 +2091,11 @@ class Handler(BaseHTTPRequestHandler):
                     latency = round((time.time() - started) * 1000)
                     store().add_message(sid, "assistant", message, model, provider)
                     receipt("vektor_chat", {"provider": provider, "model": model, "latency_ms": latency, "attempt": attempt + 1})
+                    if persona_audit:
+                        receipt("persona_chat",
+                                {**persona_audit,
+                                 "model": f"{pid}:{model}",
+                                 "status": "completed"}, True)
                     self.send_json({"ok": True, "message": message, "model": model, "provider": provider, "latency_ms": latency, "session_id": sid, "tools_used": tools_used, "bot_dispatch": bot_dispatch})
                     return
                 except EgressBlocked as exc:
@@ -1897,7 +2116,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "LLM unavailable: " + str(exc)[:240], "retryable": True, "session_id": sid}, 502); return
         self.send_json({"ok": False, "error": last_error, "retryable": True, "session_id": sid, "attempts": attempt_errors}, last_status)
 
-    def _chat_stream(self, sid, candidates, llm_messages, skill_slug=None, bot_dispatch=None):
+    def _chat_stream(self, sid, candidates, llm_messages, skill_slug=None, bot_dispatch=None, persona_audit=None):
         """Streaming chat: SSE tokens, with a full-reply fallback.
 
         Tries each candidate provider in order (same fallback as
@@ -1963,7 +2182,7 @@ class Handler(BaseHTTPRequestHandler):
                             message, tools_used = self._resolve_tools(result, endpoint, headers, model, llm_messages, sid, skill_slug)
                             if isinstance(message, str) and message.strip():
                                 self._sse({"type": "delta", "content": message})
-                                self._finish_stream(sid, provider, model, message, tools_used, started, bot_dispatch)
+                                self._finish_stream(sid, provider, model, message, tools_used, started, bot_dispatch, ({**persona_audit, "provider_id": pid} if persona_audit else None))
                             else:
                                 self._sse({"type": "error", "ok": False, "error": "Provider returned an empty reply", "retryable": True, "session_id": sid})
                             return
@@ -1997,7 +2216,7 @@ class Handler(BaseHTTPRequestHandler):
                             message, tools_used = self._resolve_tools(result, endpoint, headers, model, llm_messages, sid, skill_slug)
                             if isinstance(message, str) and message.strip():
                                 self._sse({"type": "delta", "content": message})
-                                self._finish_stream(sid, provider, model, message, tools_used, started, bot_dispatch)
+                                self._finish_stream(sid, provider, model, message, tools_used, started, bot_dispatch, ({**persona_audit, "provider_id": pid} if persona_audit else None))
                             else:
                                 self._sse({"type": "error", "ok": False, "error": "Provider returned an empty reply", "retryable": True, "session_id": sid})
                             return
@@ -2005,7 +2224,7 @@ class Handler(BaseHTTPRequestHandler):
                         if not message.strip():
                             self._sse({"type": "error", "ok": False, "error": "Provider returned an empty reply", "retryable": True, "session_id": sid})
                             return
-                        self._finish_stream(sid, provider, model, message, [], started, bot_dispatch)
+                        self._finish_stream(sid, provider, model, message, [], started, bot_dispatch, ({**persona_audit, "provider_id": pid} if persona_audit else None))
                         return
                 except (HTTPError, URLError, TimeoutError, ValueError, EgressBlocked) as exc:
                     self._sse({"type": "error", "ok": False, "error": "Stream failed: " + str(exc)[:200], "retryable": True, "session_id": sid})
@@ -2270,18 +2489,36 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"skills": discover_skills(ROOT, VEKTOR_STATE)}); return
         if self.path == "/api/shell/approvals":
             if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
-            now = time.time()
-            # F4: snapshot under the lock so a concurrent consume
-            # cannot mutate the dict mid-iteration.
-            with _SHELL_APPROVALS_LOCK:
-                items = list(_SHELL_APPROVALS.items())
-            pending = [{"approval_id": aid, "command": ap["command"],
-                        "session_id": ap["session_id"],
-                        "approved": ap["approved"], "used": ap["used"],
-                        "expires_in_s": max(0, int(ap["expires"] - now))}
-                       for aid, ap in items
-                       if not ap["used"] and now <= ap["expires"]]
-            self.send_json({"approvals": pending}); return
+            self.send_json({"approvals": _shell_pending_items()}); return
+        if self.path == "/api/approvals/pending":
+            # Unified Approval Window feed: every staged shell command
+            # and bot dispatch awaiting Wallace's tap, exact detail +
+            # fingerprint + countdown. Authenticated only.
+            if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            pending = (_shell_pending_items()
+                       + bot_system.list_staged_detailed())
+            pending.sort(key=lambda item: item.get("created") or 0)
+            self.send_json({"ok": True, "pending": pending,
+                            "count": len(pending)}); return
+        if self.path == "/api/approvals/receipts":
+            # Approval audit trail: staged/approved/denied/expired/
+            # executed receipts with approver identity + timestamps.
+            if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            actions = {"shell_staged", "shell_approved", "shell_denied",
+                       "shell_executed", "shell_refused", "shell_failed",
+                       "bot_dispatch_staged", "bot_approved",
+                       "bot_denied", "bot_approval_refused",
+                       "bot_dispatch"}
+            rows = [r for r in store().list_receipts(200)
+                    if r.get("action") in actions][:50]
+            for row in rows:
+                detail = row.get("detail")
+                if isinstance(detail, str):
+                    try:
+                        row["detail"] = json.loads(detail)
+                    except ValueError:
+                        row["detail"] = {"value": detail}
+            self.send_json({"ok": True, "receipts": rows}); return
         if self.path == "/api/voice/status":
             try:
                 from voice_agent.config import VoiceConfig
@@ -2415,6 +2652,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
             result = bot_system.approve_staged(
                 staged_id, approver, store=store(), receipt_sink=receipt)
+            self.send_json(result, result.get("http_status", 200)); return
+        if path == "/api/bots/deny":
+            # Deny one staged bot dispatch so it can never run.
+            # Authenticated session only; denier identity from the
+            # session, never the request body.
+            if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            staged_id = data.get("staged_id", "")
+            if not isinstance(staged_id, str) or not staged_id:
+                self.send_json({"ok": False, "error": "staged_id is required", "retryable": False}, 400); return
+            approver = _approver_identity(self)
+            if approver is None:
+                self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            result = bot_system.deny_staged(
+                staged_id, approver, receipt_sink=receipt)
             self.send_json(result, result.get("http_status", 200)); return
         if path == "/api/voice/token":
             self.voice_token(data); return
@@ -2583,16 +2834,60 @@ class Handler(BaseHTTPRequestHandler):
             receipt("skill_saved", {"path":str(target),"title":heading}, True, True)
             self.send_json({"ok":True,"path":str(target),"slug":slug,"loadable":True}); return
         if path == "/api/shell/approve":
-            # Approve one staged shell command (single-use, 10-minute
-            # expiry). The model must then re-issue run_shell with the
-            # same command + approval_id for it to execute.
+            # Approve AND execute one staged shell command, live and
+            # server-side (Wallace, 2026-12-12: approvals must be real,
+            # not model-narrated). The old flow only set a flag and
+            # waited for the model to re-issue run_shell — approval
+            # depended on the model, which is exactly what felt faked.
+            # Now Wallace's authenticated tap consumes the single-use
+            # approval atomically and runs the exact staged command in
+            # the sandbox; output + receipts return in this response.
+            # The approver identity comes from the session only; any
+            # client-supplied "approved"/"approver" field is ignored.
+            # The shell tool setting is RECHECKED at execution time
+            # (P2): disabling shell in Settings after staging must
+            # refuse the approve tap — approval never runs a tool the
+            # owner has since turned off. Checked before the
+            # single-use approval is consumed, so the staged record
+            # survives to expire unused.
             if not require_auth(self): self.send_json({"ok":False,"error":"Authentication required"}, 401); return
+            if self.setting("kill_switch", False):
+                self.send_json({"ok":False,"error":"Kill switch is active"}, 423); return
+            if "shell" not in set(self.setting("tools", [])):
+                self.send_json({"ok":False,"error":"Shell tool is disabled"}, 403); return
             approval_id = data.get("approval_id", "")
             if not isinstance(approval_id, str) or not approval_id:
                 self.send_json({"ok":False,"error":"approval_id is required"}, 400); return
-            # F4: the approve write goes through the same lock as the
-            # consume step, so an approval cannot be approved and
-            # consumed in a torn state.
+            approver = _approver_identity(self)
+            if approver is None:
+                self.send_json({"ok":False,"error":"Authentication required"}, 401); return
+            gate = aegis_gate("execute_shell", risk=4)
+            if not gate.get("allowed"):
+                receipt("shell_refused",
+                        {"approval_id": approval_id,
+                         "mode": gate.get("mode"), "approver": approver},
+                        True)
+                self.send_json({"ok":False,"error":"Aegis gate refused shell execution: " + str(gate.get("mode"))}, 403); return
+            containment = self._shell_containment_status()
+            if not containment.get("available"):
+                # F2: no verified boundary, no execution. Refused
+                # BEFORE the single-use approval is consumed, so the
+                # staged record survives to expire unused.
+                reason = str(containment.get("reason") or "unavailable")
+                receipt("shell_refused",
+                        {"approval_id": approval_id,
+                         "reason": "containment unavailable",
+                         "detail": reason,
+                         "approver": approver}, True)
+                self.send_json({"ok": False, "executed": False,
+                                "error": "Shell execution is disabled: "
+                                         "sandbox containment could not be "
+                                         "verified (" + reason[:200] + ")"},
+                               503)
+                return
+            # F4: validate + consume atomically under the same lock as
+            # every other approval transition; the lock is released
+            # before the subprocess runs.
             with _SHELL_APPROVALS_LOCK:
                 ap = _SHELL_APPROVALS.get(approval_id)
                 if ap is None:
@@ -2601,9 +2896,97 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok":False,"error":"Approval already used"}, 409); return
                 if time.time() > ap["expires"]:
                     self.send_json({"ok":False,"error":"Approval expired"}, 410); return
+                fingerprint = ap.get("fingerprint") or _shell_fingerprint(
+                    ap["command"], ap["session_id"])
+                if _shell_fingerprint(ap["command"],
+                                      ap["session_id"]) != fingerprint:
+                    self.send_json({"ok":False,"error":"Action fingerprint mismatch — staged command was altered"}, 409); return
+                sid = ap["session_id"]
+                count = _SHELL_CALL_COUNTS.get(sid, 0)
+                if count >= SHELL_CALL_CAP_PER_SESSION:
+                    self.send_json({"ok":False,"error":"Shell call cap reached for this session (5 executed commands)"}, 429); return
                 ap["approved"] = True
-            receipt("shell_approved", {"approval_id": approval_id, "command": ap["command"][:500]}, True, True)
-            self.send_json({"ok":True, "approval_id": approval_id, "command": ap["command"]}); return
+                ap["approver"] = approver
+                ap["approved_at"] = time.time()
+                ap["used"] = True
+                _SHELL_CALL_COUNTS[sid] = count + 1
+                command = ap["command"]
+            receipt("shell_approved",
+                    {"approval_id": approval_id,
+                     "command": command[:500],
+                     "fingerprint": fingerprint,
+                     "approver": approver}, True, True)
+            try:
+                timeout_s = int(data.get("timeout", SANDBOX_TIMEOUT))
+            except (TypeError, ValueError):
+                timeout_s = SANDBOX_TIMEOUT
+            timeout_s = max(1, min(120, timeout_s))
+            try:
+                sandbox = Sandbox(str(self._shell_workdir()))
+                result = sandbox.run(["/bin/sh", "-c", command],
+                                     timeout=timeout_s)
+            except Exception as exc:  # noqa: BLE001 - sandbox failure is receipted evidence
+                # The single-use approval has already been consumed
+                # above. An unexpected sandbox/launcher exception must
+                # still leave a failure receipt and a controlled
+                # response; it must not escape as an unhandled handler
+                # error with no audit trail.
+                failure = _scrub_command_tokens(
+                    _redact_secret_text(f"{type(exc).__name__}: {exc}")
+                    .replace("\x1b", ""), command)[:300]
+                receipt("shell_failed",
+                        {"approval_id": approval_id,
+                         "command": command[:500],
+                         "fingerprint": fingerprint,
+                         "approver": approver,
+                         "error": failure}, True, True)
+                self.send_json({"ok": False, "executed": False,
+                                "approval_id": approval_id,
+                                **_shell_echo(command),
+                                "fingerprint": fingerprint,
+                                "approver": approver,
+                                "error": "Sandbox execution failed: " + failure}, 500); return
+            if result.get("containment_refused"):
+                # F2: the approval was consumed, then the jail failed.
+                # Fail closed with a sanitized audit receipt (no raw
+                # command, no launch detail beyond the reason).
+                failure = secretsafe.sanitize_output(
+                    result.get("containment_reason") or "unavailable",
+                    command)
+                receipt("shell_failed",
+                        {"approval_id": approval_id,
+                         "command": command[:500],
+                         "fingerprint": fingerprint,
+                         "approver": approver,
+                         "returncode": None,
+                         "error": "containment unavailable: " + failure},
+                        True, True)
+                self.send_json({"ok": False, "executed": False,
+                                "approval_id": approval_id,
+                                **_shell_echo(command),
+                                "fingerprint": fingerprint,
+                                "approver": approver,
+                                "error": "Sandbox containment unavailable; "
+                                         "command not run"}, 503)
+                return
+            receipt("shell_executed",
+                    {"approval_id": approval_id,
+                     "command": command[:500],
+                     "fingerprint": fingerprint,
+                     "approver": approver,
+                     "returncode": result["returncode"],
+                     "timed_out": result["timed_out"]}, True, True)
+            self.send_json({"ok":True, "executed": True,
+                            "approval_id": approval_id,
+                            **_shell_echo(command),
+                            "fingerprint": fingerprint,
+                            "approver": approver,
+                            "returncode": result["returncode"],
+                            "stdout": secretsafe.sanitize_output(
+                                result["stdout"], command),
+                            "stderr": secretsafe.sanitize_output(
+                                result["stderr"], command),
+                            "timed_out": result["timed_out"]}); return
         if path == "/api/shell/deny":
             # Deny one staged shell command: drop it so it can never run.
             # Same gate as approve — authenticated caller only, checked
@@ -2612,6 +2995,9 @@ class Handler(BaseHTTPRequestHandler):
             approval_id = data.get("approval_id", "")
             if not isinstance(approval_id, str) or not approval_id:
                 self.send_json({"ok":False,"error":"approval_id is required"}, 400); return
+            approver = _approver_identity(self)
+            if approver is None:
+                self.send_json({"ok":False,"error":"Authentication required"}, 401); return
             with _SHELL_APPROVALS_LOCK:
                 ap = _SHELL_APPROVALS.get(approval_id)
                 if ap is None:
@@ -2620,9 +3006,23 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok":False,"error":"Approval already used"}, 409); return
                 if time.time() > ap["expires"]:
                     self.send_json({"ok":False,"error":"Approval expired"}, 410); return
-                del _SHELL_APPROVALS[approval_id]
-            receipt("shell_denied", {"approval_id": approval_id, "command": ap["command"][:500]}, True, False)
-            self.send_json({"ok":True, "approval_id": approval_id, "command": ap["command"]}); return
+                # Keep the record, marked denied+used: a later approve
+                # or model re-issue is refused as already used, and the
+                # audit trail keeps the binding.
+                ap["denied"] = True
+                ap["denied_by"] = approver
+                ap["used"] = True
+                command = ap["command"]
+                fingerprint = ap.get("fingerprint")
+            receipt("shell_denied",
+                    {"approval_id": approval_id,
+                     "command": command[:500],
+                     "fingerprint": fingerprint,
+                     "approver": approver}, True, False)
+            self.send_json({"ok":True, "executed": False,
+                            "approval_id": approval_id,
+                            **_shell_echo(command),
+                            "approver": approver}); return
         if path == "/api/login":
             expected = os.environ.get("VEKTORCODE_TOOL_PASSWORD")
             if not expected and os.environ.get("RENDER"):

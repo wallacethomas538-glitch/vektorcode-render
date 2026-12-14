@@ -538,6 +538,18 @@ body {
 .approval-deny { background: none; color: var(--text-primary); }
 .approval-actions button:disabled { opacity: 0.5; cursor: default; }
 
+/* Approval Window — separate modal that auto-opens on staging
+   (Wallace, 2026-12-12). Above command view so a staged action is
+   never hidden behind another overlay. */
+.approval-overlay { z-index: 1100; }
+.approval-window { max-width: 640px; width: 94vw; max-height: 90dvh; overflow-y: auto; }
+.approval-list { display: flex; flex-direction: column; gap: 10px; margin: 10px 0; }
+.approval-countdown { color: var(--accent-primary); font-weight: 700; }
+.approval-audit-title { margin: 16px 0 6px; font-size: 0.95rem; }
+.approval-receipts { display: flex; flex-direction: column; gap: 4px; max-height: 30dvh; overflow-y: auto; }
+.approval-receipt { font-size: 0.75rem; color: var(--text-dim); word-break: break-word; border-bottom: var(--glass-border); padding-bottom: 4px; }
+.approval-badge.has-pending { color: #000; background: var(--accent-primary); font-weight: 700; }
+
 /* Command view — big-text full-screen talk-to-the-agent page (Wallace, 2026-12-03).
    Reachable from the mobile bar and the desktop header, in any format. */
 .command-view { display: none; position: fixed; inset: 0; z-index: 1000; background: #050507; flex-direction: column; }

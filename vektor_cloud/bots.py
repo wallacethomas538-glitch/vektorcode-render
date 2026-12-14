@@ -1238,6 +1238,10 @@ def work_verdict(ctx, task, params):
     failed_n = (int(m_fail.group(1)) if m_fail else 0) + \
                (int(m_err.group(1)) if m_err else 0)
     failing = re.findall(r"FAILED (\S+)", detail)
+    if "containment unavailable" in detail or "containment_refused" in detail:
+        return {"status": "blocked", "verdict": "BLOCKED",
+                "summary": "Sandbox containment unavailable; Verdict "
+                           "cannot certify what it did not run."}
     if "No module named pytest" in detail:
         return {"status": "blocked", "verdict": "BLOCKED",
                 "summary": "pytest is not installed in this environment; "
@@ -2231,6 +2235,78 @@ def classify_for_chat(task_text):
 _STAGED = {}
 _STAGED_LOCK = threading.Lock()
 
+# Phase 4 F5: retention policy for staged dispatch records. They are
+# in-memory only, and the durable audit trail is the receipts DB (the
+# bot_dispatch_staged / bot_approved / bot_denied receipts carry the
+# redacted task, the bot, the fingerprint and the approver). The
+# in-memory record exists solely so an approval can be consumed; once
+# it is terminal (used, denied, or expired) it is kept for
+# STAGED_TERMINAL_RETENTION_SECONDS so a late approve/deny still gets
+# "already used"/"expired" instead of "unknown", then purged. Active
+# (unused, unexpired) records are NEVER purged. A hard record ceiling
+# drops the oldest terminal records first; staging is refused when the
+# number of active records reaches STAGED_MAX_ACTIVE.
+STAGED_TERMINAL_RETENTION_SECONDS = 3600
+STAGED_MAX_RECORDS = 500
+STAGED_MAX_ACTIVE = 200
+
+
+def _is_terminal(record, now):
+    return bool(record.get("used") or record.get("denied")
+                or now > record.get("expires", 0))
+
+
+def _purge_staged_locked(now=None):
+    """Drop terminal records past retention, then cap the dict.
+
+    Caller MUST hold _STAGED_LOCK. Terminal = used, denied, or
+    expired. The retention clock starts at the terminal timestamp, so
+    an approval that expires is not purged the instant it expires.
+    Active records are never removed here; if the ceiling is still
+    exceeded once every terminal record is gone, the excess active
+    records stay (they are bounded by the TTL and the active cap) —
+    "bounded cleanup" never means dropping something that can still
+    run.
+    """
+    now = time.time() if now is None else now
+    for staged_id, record in list(_STAGED.items()):
+        if not _is_terminal(record, now):
+            continue
+        # The retention clock starts when the record BECAME terminal:
+        # denial time for denied records, consumption time for used
+        # ones, expiry for merely-expired ones. (Taking the maximum of
+        # every timestamp would let a later expiry delay cleanup of an
+        # already-denied record.)
+        if record.get("denied"):
+            terminal_at = (record.get("denied_at")
+                           or record.get("used_at")
+                           or record.get("expires") or 0)
+        elif record.get("used"):
+            terminal_at = (record.get("used_at")
+                           or record.get("expires") or 0)
+        else:
+            terminal_at = record.get("expires") or 0
+        if now - terminal_at >= STAGED_TERMINAL_RETENTION_SECONDS:
+            _STAGED.pop(staged_id, None)
+    overflow = len(_STAGED) - STAGED_MAX_RECORDS
+    if overflow > 0:
+        terminal = sorted(
+            (r for r in _STAGED.values() if _is_terminal(r, now)),
+            key=lambda r: r.get("created") or 0)
+        for record in terminal[:overflow]:
+            _STAGED.pop(record.get("id"), None)
+
+
+def purge_staged(now=None):
+    """Public entry point for cleanup (also used by tests)."""
+    with _STAGED_LOCK:
+        _purge_staged_locked(now)
+
+
+def _active_staged_locked(now=None):
+    now = time.time() if now is None else now
+    return sum(1 for r in _STAGED.values() if not _is_terminal(r, now))
+
 
 def _fingerprint(task, bot_id, params):
     """sha256 over the canonical action: task + bot + params. Any
@@ -2242,15 +2318,26 @@ def _fingerprint(task, bot_id, params):
 
 
 def _stage(task, bot, params, route, gate):
-    staged_id = "stg-" + secrets.token_hex(8)
+    """Create one staged record, or None when the active cap is hit.
+
+    Phase 4 F5: expired/terminal records are purged on the way in (the
+    dict is bounded, not just filtered), and staging is refused at
+    STAGED_MAX_ACTIVE live approvals so the store cannot grow without
+    bound inside the TTL window.
+    """
     now = time.time()
-    record = {"id": staged_id, "task": str(task), "bot": bot.id,
-              "params": params or {},
-              "fingerprint": _fingerprint(task, bot.id, params),
-              "route": route, "gate": gate, "created": now,
-              "expires": now + STAGED_TTL_SECONDS,
-              "approved": False, "approver": None, "used": False}
     with _STAGED_LOCK:
+        _purge_staged_locked(now)
+        if _active_staged_locked(now) >= STAGED_MAX_ACTIVE:
+            return None
+        staged_id = "stg-" + secrets.token_hex(8)
+        record = {"id": staged_id, "task": str(task), "bot": bot.id,
+                  "params": params or {},
+                  "fingerprint": _fingerprint(task, bot.id, params),
+                  "route": route, "gate": gate, "created": now,
+                  "expires": now + STAGED_TTL_SECONDS,
+                  "approved": False, "approver": None, "used": False,
+                  "denied": False, "denied_by": None}
         _STAGED[staged_id] = record
     return record
 
@@ -2260,6 +2347,7 @@ def list_staged():
     truncated and redacted; params are never echoed."""
     now = time.time()
     with _STAGED_LOCK:
+        _purge_staged_locked(now)
         return [{"id": r["id"], "bot": r["bot"],
                  "task": redact(r["task"])[:200],
                  "fingerprint": r["fingerprint"],
@@ -2269,6 +2357,88 @@ def list_staged():
                 for r in _STAGED.values()]
 
 
+def list_staged_detailed():
+    """Pending staged dispatches for the Approval Window: the exact
+    task (secret-redacted, never truncated), redacted params, and the
+    full binding detail Wallace approves against. Used/denied/expired
+    records are excluded — they can no longer run."""
+    now = time.time()
+    with _STAGED_LOCK:
+        _purge_staged_locked(now)
+        records = [dict(r) for r in _STAGED.values()]
+    pending = []
+    for r in records:
+        if r["used"] or r.get("denied") or now > r["expires"]:
+            continue
+        route = r.get("route") or {}
+        pending.append({
+            "kind": "bot", "id": r["id"], "bot": r["bot"],
+            "task": redact(r["task"]),
+            "params": _redact_detail(r.get("params") or {}),
+            "fingerprint": r["fingerprint"],
+            "staged_by": "VektùrCode dispatch (%s route)"
+                         % (route.get("method") or "chat"),
+            "created": r["created"], "expires": r["expires"],
+            "expires_in_s": max(0, int(r["expires"] - now)),
+            "approved": r["approved"], "approver": r["approver"]})
+    pending.sort(key=lambda item: item["created"])
+    return pending
+
+
+def deny_staged(staged_id, approver, *, receipt_sink=None):
+    """Deny one staged dispatch so it can never run. Same identity
+    rule as approve_staged: `approver` comes from the authenticated
+    session, never client fields. The record is kept, marked
+    denied+used, so a later approve is refused as already used."""
+    sink = receipt_sink or _default_receipt_sink
+
+    def _receipt(action, detail, sensitive=False, appr=False):
+        return sink(action, _redact_detail(detail), sensitive, appr)
+
+    if not approver or not isinstance(approver, str):
+        rid = _receipt("bot_approval_refused",
+                       {"staged_id": staged_id,
+                        "reason": "approver identity is required",
+                        "approver": approver}, sensitive=True)
+        return {"status": "refused", "ok": False, "http_status": 401,
+                "reason": "approver identity is required",
+                "receipts": [rid], "executed": False}
+    with _STAGED_LOCK:
+        record = _STAGED.get(staged_id)
+        if record is None:
+            reason, status = "unknown staged_id", 404
+        elif record["used"]:
+            reason, status = "staged approval already used (single-use)", 409
+        elif time.time() > record["expires"]:
+            reason, status = "staged approval expired (10 minutes)", 410
+        else:
+            record["denied"] = True
+            record["denied_by"] = approver
+            record["denied_at"] = time.time()
+            record["used"] = True
+            record["used_at"] = record["denied_at"]
+            # F5: terminal records keep no task/params payload — the
+            # receipt trail is the audit copy, and nothing can run.
+            record["task"] = ""
+            record["params"] = {}
+            reason, status = None, 200
+            bot_id, fingerprint = record["bot"], record["fingerprint"]
+    if reason is not None:
+        rid = _receipt("bot_approval_refused",
+                       {"staged_id": staged_id, "reason": reason,
+                        "approver": approver}, sensitive=True)
+        return {"status": "refused", "ok": False, "http_status": status,
+                "reason": reason, "receipts": [rid], "executed": False}
+    rid = _receipt("bot_denied",
+                   {"staged_id": staged_id, "bot": bot_id,
+                    "fingerprint": fingerprint, "approver": approver},
+                   sensitive=True)
+    return {"status": "denied", "ok": True, "http_status": 200,
+            "staged_id": staged_id, "bot": bot_id,
+            "fingerprint": fingerprint, "receipts": [rid],
+            "executed": False}
+
+
 def _risk_num(bot):
     return {"low": 2, "medium": 4, "high": 7}.get(bot.risk, 3)
 
@@ -2276,13 +2446,192 @@ def _risk_num(bot):
 def _result_summary(result):
     """One-line, redacted, capped summary of a bot result for receipts
     and the chat UI. Returns "" when there is no usable summary —
-    callers must not invent one."""
+    callers must not invent one. Hard cap: 300 chars TOTAL (the
+    [truncated] marker sanitize_output appends counts against it)."""
     if not isinstance(result, dict):
         return ""
     summary = result.get("summary")
     if not isinstance(summary, str) or not summary.strip():
         return ""
-    return sanitize_output(redact(summary), 300)
+    cleaned = sanitize_output(redact(summary), 300)
+    return cleaned[:300]
+
+
+_RESULT_DETAIL_KEYS = (
+    "findings", "detail", "details", "reply", "research", "evaluation",
+    "draft_body", "evidence", "checks", "fetched", "health_checks",
+    "memory_hits", "verdict", "note", "error", "errors",
+)
+RESULT_DETAIL_MAX_CHARS = 1200
+
+
+def _result_detail(result):
+    """The bot's REAL execution output beyond status/summary: finding
+    lines and detail fields the work function actually produced,
+    redacted and hard-capped. Returns "" when the bot produced no
+    detail payload — callers show status+summary only, never invent
+    detail. Deterministic field order; list items capped at 12 and
+    each line capped at 300 chars so one huge finding cannot starve
+    the remaining findings out of the 1200-char total budget."""
+    if not isinstance(result, dict):
+        return ""
+    lines = []
+
+    def _line(text):
+        cleaned = sanitize_output(redact(text), 300)[:300]
+        if cleaned.strip():
+            lines.append(cleaned)
+
+    for key in _RESULT_DETAIL_KEYS:
+        value = result.get(key)
+        if value is None or value == "" or value == [] or value == {}:
+            continue
+        if isinstance(value, list):
+            for item in value[:12]:
+                if isinstance(item, dict):
+                    bits = []
+                    for sub in ("severity", "check", "message", "detail",
+                                "url", "label", "status", "error"):
+                        v = item.get(sub)
+                        if isinstance(v, str) and v.strip():
+                            bits.append(v.strip())
+                    if bits:
+                        _line(" · ".join(bits))
+                elif isinstance(item, str) and item.strip():
+                    _line(item.strip())
+        elif isinstance(value, dict):
+            try:
+                _line(json.dumps(value, default=str))
+            except (TypeError, ValueError):
+                pass
+        elif isinstance(value, str) and value.strip():
+            _line(value.strip())
+    if not lines:
+        return ""
+    text = sanitize_output(redact("\n".join(lines)), RESULT_DETAIL_MAX_CHARS)
+    return text[:RESULT_DETAIL_MAX_CHARS]
+
+
+RESULT_VIEW_MAX_DEPTH = 6
+RESULT_VIEW_MAX_ITEMS = 50
+RESULT_VIEW_MAX_STR_CHARS = 2000
+RESULT_VIEW_MAX_TOTAL_CHARS = 20000
+
+_TRUNCATED = "[truncated]"
+
+
+def _param_values(params, floor=8):
+    """Caller-supplied param values a bot result must never echo raw.
+
+    Only OPAQUE single tokens qualify (no path separator, no
+    whitespace, >= `floor` chars). A path or a sentence passed as a
+    parameter is contract data — substring-replacing it would mutate
+    legitimate results (e.g. ``quarantine_partial[].path``), so it is
+    left to shape-based `redact()` instead. A secret that hides inside
+    a larger free-text value cannot be isolated without guessing; that
+    residual is documented in the remediation report.
+    """
+    found = set()
+
+    def walk(obj, depth=0):
+        if depth > 8:
+            return
+        if isinstance(obj, str):
+            text = obj.strip()
+            if (len(text) >= floor and "/" not in text
+                    and "\\" not in text and not any(
+                        ch.isspace() for ch in text)):
+                found.add(text)
+        elif isinstance(obj, dict):
+            for value in obj.values():
+                walk(value, depth + 1)
+        elif isinstance(obj, (list, tuple)):
+            for value in obj:
+                walk(value, depth + 1)
+
+    walk(params)
+    return tuple(sorted(found, key=len, reverse=True))
+
+
+def _scrub_value(text, needles=()):
+    """Sanitize one result string: shape redaction, then remove any
+    caller-supplied opaque param value (identity, token-boundary aware
+    so a value embedded in a longer word is not half-replaced), then
+    cap."""
+    cleaned = redact(text[:RESULT_VIEW_MAX_STR_CHARS])
+    for needle in needles:
+        if needle and needle in cleaned:
+            cleaned = re.sub(
+                r"(?<![A-Za-z0-9])" + re.escape(needle)
+                + r"(?![A-Za-z0-9])", "[REDACTED]", cleaned)
+    return cleaned[:RESULT_VIEW_MAX_STR_CHARS]
+
+
+def _bounded_result_view(obj, depth=0, needles=()):
+    """A bounded, sanitized projection of a bot result (Phase 4 F4).
+
+    The raw result object NEVER leaves this module: every string is
+    `redact()`ed, containers are capped (depth, item count, per-string
+    length) and the total serialized size is capped with a visible
+    marker. Callers get a real, useful structure — not an unrestricted
+    internal object — and the limits are enforced recursively, so a
+    deeply nested oversized payload cannot bypass them.
+
+    Keys are preserved (dashboard contract data such as
+    ``quarantine_partial[].path``) but VALUES are redacted, which is
+    why this recurses over values instead of scrubbing the whole JSON
+    blob (the round-2.10 regression).
+
+    ``needles`` are caller-supplied param values (see `_param_values`):
+    they are removed from every string by identity, so a value the
+    caller passed in cannot ride back out inside a bot result. Cheap
+    audit data such as sha256 digests is NOT masked — only known
+    caller values and recognizable credential shapes are.
+    """
+    if depth > RESULT_VIEW_MAX_DEPTH:
+        return _TRUNCATED
+    if isinstance(obj, str):
+        return _scrub_value(obj, needles)
+    if isinstance(obj, dict):
+        out = {}
+        for index, (key, value) in enumerate(obj.items()):
+            if index >= RESULT_VIEW_MAX_ITEMS:
+                out[_TRUNCATED] = True
+                break
+            clean_key = _scrub_value(str(key)[:200], needles)
+            if clean_key in out:  # redaction collision: keep both, leak neither
+                n = 2
+                while f"{clean_key}#{n}" in out:
+                    n += 1
+                clean_key = f"{clean_key}#{n}"
+            out[clean_key] = _bounded_result_view(
+                value, depth + 1, needles)
+        return out
+    if isinstance(obj, (list, tuple)):
+        items = [_bounded_result_view(v, depth + 1, needles)
+                 for v in obj[:RESULT_VIEW_MAX_ITEMS]]
+        if len(obj) > RESULT_VIEW_MAX_ITEMS:
+            items.append(_TRUNCATED)
+        return items
+    if isinstance(obj, (int, float, bool)) or obj is None:
+        return obj
+    # Anything else (bytes, sets, custom objects) is stringified and
+    # capped — never passed through as an object.
+    return _scrub_value(str(obj), needles)
+
+
+def _cap_result_payload(view):
+    """Final hard cap on the serialized projection (20k chars)."""
+    try:
+        blob = json.dumps(view, default=str)
+    except (TypeError, ValueError):
+        return {"status": "unrepresentable", "detail": _TRUNCATED}
+    if len(blob) <= RESULT_VIEW_MAX_TOTAL_CHARS:
+        return view
+    return {"status": view.get("status") if isinstance(view, dict)
+            else None,
+            "detail": _TRUNCATED,
+            "note": "result exceeded the response cap; fields omitted"}
 
 
 def _execute(task, bot, params, route, gate, *, approved, approver,
@@ -2308,18 +2657,28 @@ def _execute(task, bot, params, route, gate, *, approved, approver,
                   "summary": redact(f"{type(exc).__name__}: {exc}")[:300]}
     if isinstance(result.get("summary"), str):
         result["summary"] = sanitize_output(result["summary"])
-    result_summary = _result_summary(result)
+    # F4: the raw result object does not leave this function. A
+    # recursive bounded view (redacted values, depth/item/string/total
+    # caps) is what reaches receipts, the chat UI and the API. Caller
+    # param values are removed by identity so a token/password passed
+    # in cannot be echoed back inside the result.
+    view = _cap_result_payload(
+        _bounded_result_view(result, needles=_param_values(params)))
+    result_summary = _result_summary(view)
+    result_detail = _result_detail(view)
     rid = sink("bot_dispatch",
                _redact_detail({"bot": bot.id, "route": route,
-                               "status": result.get("status"),
+                               "status": view.get("status"),
                                "result_summary": result_summary,
+                               "result_detail": result_detail,
                                "task": str(task)[:200],
                                "approver": approver if approved else None}),
                bot.risk == "high", approved)
     receipts = [rid] + [r for r in ctx.receipt_ids if r != rid]
-    return {"status": result.get("status", "completed"), "bot": bot.id,
+    return {"status": view.get("status", "completed"), "bot": bot.id,
             "bot_name": bot.name, "route": route, "gate": gate,
-            "result": result, "result_summary": result_summary,
+            "result": view, "result_summary": result_summary,
+            "result_detail": result_detail,
             "receipts": receipts, "executed": True,
             "approved": approved,
             "approver": approver if approved else None}
@@ -2391,6 +2750,18 @@ def dispatch(task, *, bot_id=None, params=None,
 
     if bot.requires_approval:
         record = _stage(task, bot, params, route, gate)
+        if record is None:
+            # F5: the live-approval store is full. Refuse rather than
+            # grow without bound; nothing runs and nothing is staged.
+            rid = _receipt("bot_dispatch_refused",
+                           {"bot": bot.id,
+                            "reason": "too many pending approvals "
+                                      "(staged store at capacity)"},
+                           sensitive=True)
+            return {"status": "refused",
+                    "reason": "too many pending approvals",
+                    "bot": bot.id, "route": route, "gate": gate,
+                    "result": None, "receipts": [rid], "executed": False}
         staged = require_approval(f"bot_dispatch:{bot.id}", _risk_num(bot))
         rid = _receipt("bot_dispatch_staged",
                        {"bot": bot.id, "route": route,
@@ -2462,10 +2833,17 @@ def approve_staged(staged_id, approver, *, store=None, memory=None,
         record["approved"] = True
         record["approver"] = approver
         record["used"] = True
+        record["used_at"] = time.time()
         task, bot_id, params = (record["task"], record["bot"],
                                 record["params"])
         route, gate = record["route"], record["gate"]
         fingerprint = record["fingerprint"]
+        # F5: the consumed record no longer needs the payload — the
+        # execution below uses the local copies, and the audit copy is
+        # the receipt. Keeping it would retain task params longer than
+        # necessary in process memory.
+        record["task"] = ""
+        record["params"] = {}
 
     bot = BOTS[bot_id]
     # Re-check the gate at execution time (kill switch / policy may
@@ -2526,7 +2904,17 @@ def chat_dispatch(task_text, *, store=None, memory=None, cascade=None,
         out["expires"] = result.get("expires")
     if result.get("result"):
         out["result"] = result["result"]
-        out["result_summary"] = result["result"].get("summary", "")
+        # Server-capped, redacted summary for chat/receipts display
+        # (P2): prefer the execute path's result_summary; fall back to
+        # a one-liner derivation — never raw unbounded bot output.
+        out["result_summary"] = (
+            result.get("result_summary")
+            or _result_summary(result["result"]))
+        # Real execution detail (findings/detail lines), redacted +
+        # capped server-side — the chat UI shows this, not status alone.
+        out["result_detail"] = (
+            result.get("result_detail")
+            or _result_detail(result["result"]))
     return out
 
 
