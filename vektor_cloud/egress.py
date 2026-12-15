@@ -46,6 +46,8 @@ VEKTOR_EGRESS_ALLOWLIST = frozenset({
     "raw.githubusercontent.com",        # Raw file contents (read)
     "api.github.com",                   # GitHub API (read)
     "html.duckduckgo.com",              # DuckDuckGo HTML search scrape
+    "lite.duckduckgo.com",              # DuckDuckGo Lite search (fallback)
+    "www.bing.com",                     # Bing search (fallback)
 
     # --- Wallace's own sites ---
     "gojojoes.com",

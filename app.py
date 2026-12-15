@@ -321,7 +321,7 @@ TOOLS = [
     ("web", "Web research", "Manual external research"),
     ("composio", "Composio MCP", "Connected extended tools"),
 ]
-RISKY_TOOLS = {"fangs", "antivirus", "shell", "web", "composio"}
+RISKY_TOOLS = {"fangs", "antivirus", "shell", "composio"}
 _STORES = {}
 
 # --- Option B web access (2026-11-07, Wallace's order) ---
@@ -2289,22 +2289,42 @@ class Handler(BaseHTTPRequestHandler):
         guard or the fetch."""
         if not isinstance(query, str) or not query.strip() or len(query) > 300:
             return {"ok": False, "error": "Enter a search query (1-300 characters)"}
-        url = "https://html.duckduckgo.com/html/?" + urlencode({"q": query.strip()})
-        guard_url(url)  # egress check — html.duckduckgo.com is allowlisted
-        resp = vektor_http().request(url, headers={"User-Agent": "VektorCode/1.0"})
-        if resp.status != 200:
-            return {"ok": False, "error": f"Web search failed: HTTP {resp.status}"}
-        html = resp.text
-        results = []
-        for match in re.finditer(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', html, re.I | re.S):
-            href = unquote(re.sub(r'&amp;', '&', match.group(1)))
-            title = re.sub(r'<.*?>', '', match.group(2)).strip()
-            title = re.sub(r'\s+', ' ', title)
-            if href.startswith('//'): href = 'https:' + href
-            if href.startswith('http'):
-                results.append({"title": title, "url": href})
-            if len(results) >= 8: break
-        return {"ok": True, "query": query.strip(), "results": results}
+        # Wallace order Dec 14, 2026: web search runs automatically,
+        # never staged for approval. DuckDuckGo bot-blocks datacenter
+        # IPs (HTTP 202 from Render), so fall back across engines.
+        engines = [
+            ("https://html.duckduckgo.com/html/?" + urlencode({"q": query.strip()}),
+             r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>'),
+            ("https://lite.duckduckgo.com/lite/?" + urlencode({"q": query.strip()}),
+             r'<a[^>]+class=[\'"]result-link[\'"][^>]+href="([^"]+)"[^>]*>(.*?)</a>'),
+            ("https://www.bing.com/search?" + urlencode({"q": query.strip()}),
+             r'<h2[^>]*><a[^>]+href="([^"]+)"[^>]*>(.*?)</a>'),
+        ]
+        ua = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+        last_status = None
+        for url, pattern in engines:
+            guard_url(url)  # egress check — search hosts are allowlisted
+            try:
+                resp = vektor_http().request(url, headers={"User-Agent": ua})
+            except (OSError, TimeoutError):
+                continue
+            last_status = resp.status
+            if resp.status != 200:
+                continue
+            results = []
+            for match in re.finditer(pattern, resp.text, re.I | re.S):
+                href = unquote(re.sub(r'&amp;', '&', match.group(1)))
+                title = re.sub(r'<.*?>', '', match.group(2)).strip()
+                title = re.sub(r'\s+', ' ', title)
+                if href.startswith('//'): href = 'https:' + href
+                if href.startswith('http'):
+                    results.append({"title": title, "url": href})
+                if len(results) >= 8: break
+            if results:
+                return {"ok": True, "query": query.strip(), "results": results}
+        return {"ok": False,
+                "error": f"Web search failed: HTTP {last_status}"}
 
     def web_fetch_url(self, url):
         """Fetch one public page through the egress guard and SafeHTTP.

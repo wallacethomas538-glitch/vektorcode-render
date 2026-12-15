@@ -76,7 +76,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Parity with app.py RISKY_TOOLS — bots whose work touches these tools
 # require Wallace's approval before dispatch executes them.
-RISKY_TOOLS = frozenset({"fangs", "antivirus", "shell", "web", "composio"})
+RISKY_TOOLS = frozenset({"fangs", "antivirus", "shell", "composio"})
 
 MAX_OUTPUT_CHARS = 8000
 MAX_FETCH_BYTES = 2_000_000
