@@ -61,6 +61,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 from vektor_cloud import aegis as aegis_mod
+from vektor_cloud.agent_definitions import AGENT_DEFINITIONS
 from vektor_cloud.aegis import aegis_gate, require_approval
 from vektor_cloud.core import kill_on
 from vektor_cloud.egress import EgressBlocked, guard_url
@@ -2126,6 +2127,20 @@ _register(Bot(
     "Your lane is file scanning and quarantine. A scanner, not a "
     "replacement for real antivirus; never fake a scan.",
     work=work_antivirus))
+
+
+# 11-agent definitions (Wallace's tap Dec 16, 2026): upgrade the 11
+# matching bots with their full Nov 30 definitions. Total stays 27.
+# Prompt text only — tools, permissions, approval gates, and secret
+# isolation above are unchanged. A definition naming a bot that does
+# not exist is a build error, never a silently added bot.
+for _bot_id, _definition in AGENT_DEFINITIONS.items():
+    if _bot_id not in BOTS:
+        raise RuntimeError(
+            f"agent definition for unknown bot {_bot_id!r}")
+    BOTS[_bot_id].system_prompt += (
+        "\n\n# Agent definition\n" + _definition)
+del _bot_id, _definition
 
 
 # ---------------------------------------------------------------------------
