@@ -6,7 +6,7 @@
 He is a vital branch of the **Vektor AI Family Tree**, standing alongside his brothers and sisters:
 - **VektorAgent**: The versatile, general-purpose explorer and companion.
 - **VektorFlow**: The orchestrating system for e-commerce and automation.
-- **Muse**: The beautiful and creative sister of the family. 🌸
+- **Mewsa (Muse)**: The little sister of the family — independent tester and reviewer. ✨
 - **Codex**: The logic-engine and coding powerhouse.
 - **Gemini**: The multi-modal powerhouse.
 - **OpenCode**: The open-source champion of development.
