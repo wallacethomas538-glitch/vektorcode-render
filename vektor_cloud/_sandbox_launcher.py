@@ -28,18 +28,32 @@ without cgroup write access, so a cgroup boundary would work here
 and fail there. The subreaper needs no privilege and works in both
 places.
 
-Containment (Phase 4 F2): when the parent passes a jail directory
-(``VEKTORCODE_SANDBOX_JAIL``), the launcher also enters a private
-mount + network namespace, builds a tmpfs root, bind-mounts the
-system binary/library directories read-only, bind-mounts the
-workspace at ``/work``, and chroots into it before forking the
-command. Network egress is gone (no interface in the new netns), the
-host filesystem is unreachable (chroot + private namespace), and
-``/proc`` is not mounted (it would expose other processes' roots).
-Any failure in that sequence exits ``JAIL_FAILED_EXIT`` and the
-command does not run. It needs CAP_SYS_ADMIN; on an unprivileged
-host the parent sees the failure and refuses the run (fail closed,
-verified by the runtime probe in sandbox.py — never assumed).
+Containment (Phase 4 F2, Step 6 F-1/F-2): when the parent passes a
+jail directory (``VEKTORCODE_SANDBOX_JAIL``), the launcher also
+enters private mount, network, PID, IPC, and UTS namespaces, builds
+a tmpfs root, bind-mounts the system binary/library directories
+read-only, bind-mounts the workspace at ``/work``, and chroots into
+it before forking the command. In the command child it then closes
+every inherited descriptor above stderr (complete closure — see
+``_close_inherited_fds``; the supervisor report pipe and the
+pre-chroot ``/proc`` descriptor never reach the command), drops all
+capabilities, sets ``NO_NEW_PRIVS``, and installs a seccomp
+denylist before exec. Network egress is gone (no interface in the
+new netns), the host filesystem is unreachable (chroot + private
+namespace), and ``/proc`` is not mounted (it would expose other
+processes' roots). Any failure in that sequence exits
+``JAIL_FAILED_EXIT`` (or 126 in the command child) and the command
+does not run. It needs CAP_SYS_ADMIN; on an unprivileged host the
+parent sees the failure and refuses the run (fail closed, verified
+by the runtime probe in sandbox.py — never assumed).
+
+UID drop is OPTIONAL, not guaranteed isolation: only when the host
+provisions ``VEKTORCODE_SANDBOX_UID`` (and optionally
+``VEKTORCODE_SANDBOX_GID``) naming a dedicated nobody-like user
+does the command child setgid/setuid to it. Unset, the command
+keeps the server UID and the guaranteed boundary is the namespaces
++ chroot + capability drop + ``NO_NEW_PRIVS`` + seccomp denylist
+above — never claim a UID separation that was not provisioned.
 
 Fail-closed inspection (follow-up 7): the teardown's child
 enumeration distinguishes ordinary exit races from incomplete
@@ -84,6 +98,8 @@ _SYS_CAPSET = 126  # x86_64; aarch64 = 91, resolved in _drop_capabilities
 # Linux generic syscall numbers (x86_64 and aarch64 agree on these).
 _SYS_PIDFD_OPEN = 434
 _SYS_PIDFD_SEND_SIGNAL = 424
+_SYS_CLOSE_RANGE = 436
+_UINT_MAX = 0xFFFFFFFF
 
 # --- Filesystem + network jail (Phase 4 remediation, F2) ------------
 # The shell child previously ran with the server's whole filesystem and
@@ -97,11 +113,15 @@ _SYS_PIDFD_SEND_SIGNAL = 424
 # Honest scope: it needs CAP_SYS_ADMIN (root, or a privileged
 # container). On an unprivileged host (Render's default) unshare()
 # fails and the launcher exits with JAIL_FAILED_EXIT — the parent then
-# refuses to run the command at all (fail closed). The jail does NOT
-# drop the command's UID: inside the chroot it still runs as the
-# server's UID (the workspace files are owned by that UID), so "cannot
-# read host files" comes from chroot + mount namespace, not from
-# privilege separation. Documented in the remediation report.
+# refuses to run the command at all (fail closed). Guaranteed in the
+# command child: mount/net/PID/IPC/UTS namespaces, chroot, complete
+# inherited-fd closure, all capabilities dropped, NO_NEW_PRIVS, and
+# a seccomp denylist. UID drop is NOT guaranteed: it happens only
+# when the host provisions VEKTORCODE_SANDBOX_UID/_GID (a dedicated
+# nobody-like user); unset, the command runs as the server's UID
+# (the workspace files are owned by that UID), so "cannot read host
+# files / signal host processes" comes from the namespaces + chroot
+# + seccomp, not from privilege separation.
 _CLONE_NEWNS = 0x00020000
 _CLONE_NEWUTS = 0x04000000
 _CLONE_NEWIPC = 0x08000000
@@ -720,26 +740,143 @@ def _install_seccomp():
                       ctypes.byref(prog), 0, 0) == 0
 
 
+# Upper bound for the fallback fd sweep, captured by main() BEFORE
+# RLIMIT_NOFILE is lowered and BEFORE the jail hides /proc (inside
+# the jail neither the original limit nor /proc/sys/fs/nr_open is
+# reachable, and a bound read after lowering NOFILE to 256 would
+# miss an inherited descriptor numbered above it). None until
+# captured; _fd_close_bound() then computes it on the spot.
+_FD_CLOSE_BOUND = None
+
+
+def _compute_fd_close_bound():
+    """A bound B such that every open fd is < B, or None.
+
+    /proc/sys/fs/nr_open is authoritative: the kernel never assigns
+    a descriptor >= nr_open, however the rlimits were moved since
+    the descriptor was opened. RLIMIT_NOFILE (hard, then soft) and
+    SC_OPEN_MAX are weaker candidates — valid only if captured
+    before any lowering — so the maximum finite candidate wins.
+    None means no finite bound could be established."""
+    candidates = []
+    try:
+        with open("/proc/sys/fs/nr_open") as fh:
+            nr_open = int(fh.read().strip())
+        if nr_open > 3:
+            candidates.append(nr_open)
+    except (OSError, ValueError):
+        pass
+    if resource is not None and hasattr(resource, "RLIMIT_NOFILE"):
+        try:
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            for value in (hard, soft):
+                if value != resource.RLIM_INFINITY and value > 3:
+                    candidates.append(int(value))
+        except (OSError, ValueError):
+            pass
+    try:
+        open_max = os.sysconf("SC_OPEN_MAX")
+        if isinstance(open_max, int) and open_max > 3:
+            candidates.append(open_max)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return max(candidates) if candidates else None
+
+
+def _fd_close_bound():
+    if _FD_CLOSE_BOUND is not None:
+        return _FD_CLOSE_BOUND
+    return _compute_fd_close_bound()
+
+
+def _try_close_range(first, last):
+    """close_range(first, last, 0); True only on kernel success.
+
+    Prefers the glibc wrapper (glibc >= 2.34), falls back to the raw
+    syscall (kernel >= 5.9). Any failure returns False so the caller
+    tries the next complete mechanism — never a partial claim."""
+    if first > last:
+        return True
+    try:
+        libc = _libc()
+    except OSError:
+        return False
+    ctypes.set_errno(0)
+    close_range = getattr(libc, "close_range", None)
+    if close_range is not None:
+        close_range.restype = ctypes.c_int
+        close_range.argtypes = (ctypes.c_uint, ctypes.c_uint,
+                                ctypes.c_int)
+        return close_range(first, last, 0) == 0
+    return libc.syscall(_SYS_CLOSE_RANGE, ctypes.c_uint(first),
+                        ctypes.c_uint(last), ctypes.c_uint(0)) == 0
+
+
+def _close_segments(keep):
+    """[first, last] ranges covering every fd not in keep.
+
+    The final segment ends at UINT_MAX: close_range caps it at the
+    kernel's nr_open, so no descriptor number escapes it."""
+    segments = []
+    start = 0
+    for fd in sorted(set(keep)):
+        if fd > start:
+            segments.append((start, fd - 1))
+        start = max(start, fd + 1)
+    segments.append((start, _UINT_MAX))
+    return segments
+
+
 def _close_inherited_fds(keep=(0, 1, 2)):
-    """Close every fd above stderr in the command child (F-2).
+    """Close EVERY fd not in keep in the command child (F-2).
 
     The supervisor report pipe and the pre-chroot /proc descriptor
     must never reach the command: a brute-forced report fd lets a
-    hostile command forge teardown evidence. Sweep /proc/self/fd
-    when available (pre-chroot there is no /proc in the jail, so
-    fall back to a bounded range close)."""
+    hostile command forge teardown evidence. Closure must therefore
+    be complete for descriptor numbers of any size — the previous
+    fallback (range(3, 1024) when /proc/self/fd was unavailable,
+    which is exactly the in-jail case) left a descriptor numbered
+    above 1023 open.
+
+    Mechanisms, in order, each complete on its own:
+    1. close_range(3, UINT_MAX, 0) (segmented around keep) — the
+       kernel closes every descriptor in range, any number.
+    2. /proc/self/fd enumeration, when /proc is reachable (outside
+       the jail) — closes exactly the descriptors that exist.
+    3. Bounded sweep os.closerange up to _fd_close_bound() — the
+       bound captured before NOFILE was lowered / /proc hidden, so
+       it covers descriptors opened under a higher earlier limit.
+    Returns True only when one complete mechanism succeeded. False
+    means closure cannot be guaranteed and the caller must refuse
+    to exec (fail closed)."""
+    keep = tuple(keep)
+    if all(_try_close_range(first, last)
+           for first, last in _close_segments(keep)):
+        return True
+    # close_range unavailable/failed: any segment it did close is
+    # harmless; the fallbacks below re-close from scratch.
     try:
         names = os.listdir("/proc/self/fd")
         fds = [int(n) for n in names if n.isdigit()]
     except OSError:
-        fds = list(range(3, 1024))
-    for fd in fds:
-        if fd in keep:
+        fds = None
+    if fds is not None:
+        for fd in fds:
+            if fd in keep:
+                continue
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return True
+    bound = _fd_close_bound()
+    if bound is None or bound <= 3:
+        return False
+    for first, last in _close_segments(keep):
+        if first >= bound:
             continue
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        os.closerange(first, min(last + 1, bound))
+    return True
 
 
 def main(argv):
@@ -755,6 +892,11 @@ def main(argv):
             sys.stderr.write(_JAIL_MARKER + "resource limits unavailable\n")
             return JAIL_FAILED_EXIT
         os.execvp(cmd[0], cmd)
+    # Capture the fallback fd-sweep bound NOW, before RLIMIT_NOFILE
+    # is lowered below and before the jail hides /proc (F-2): a
+    # bound read later could sit below an inherited descriptor.
+    global _FD_CLOSE_BOUND
+    _FD_CLOSE_BOUND = _compute_fd_close_bound()
     resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
     resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
     # Bound file writes and disable core dumps: a command cannot fill
@@ -810,7 +952,20 @@ def main(argv):
             os.setsid()
         except OSError:
             pass
-        _close_inherited_fds()  # F-2: report fd never reaches command
+        # F-2: the report pipe and the pre-chroot /proc descriptor
+        # are closed by number first (known exactly, whatever their
+        # numbers), then every other inherited descriptor is swept.
+        # If complete closure cannot be guaranteed, refuse to exec:
+        # a command holding the report fd could forge teardown
+        # evidence, so this fails closed like cap/seccomp below.
+        for _known_fd in (report_fd, _PROC_DIR_FD):
+            if _known_fd is not None and _known_fd > 2:
+                try:
+                    os.close(_known_fd)
+                except OSError:
+                    pass
+        if not _close_inherited_fds():
+            os._exit(126)  # fail closed: fd closure not guaranteed
         if jail_root:
             # Optional dedicated-UID drop (F-1): VEKTORCODE_SANDBOX_UID
             # / _GID name a nobody-like user on a privileged host.

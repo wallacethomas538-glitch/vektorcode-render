@@ -159,6 +159,181 @@ class TestLauncherHardeningSource(unittest.TestCase):
         self.assertEqual(os.waitstatus_to_exitcode(status), 0)
 
 
+class TestFdClosureF2(unittest.TestCase):
+    """F-2 complete inherited-fd closure (Big Chat conditional
+    rejection of b20bb0a): the old fallback swept only range(3, 1024)
+    when /proc/self/fd was unavailable -- exactly the in-jail case --
+    so a descriptor numbered above 1023 (e.g. a high report pipe)
+    survived into the command and teardown evidence was forgeable.
+    These tests use a deliberately high descriptor (2048) and force
+    each mechanism in turn. Safe local fixtures only."""
+
+    HIGH_FD = 2048
+
+    def _require_high_fd(self):
+        import resource
+        soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft != resource.RLIM_INFINITY and soft <= self.HIGH_FD:
+            self.skipTest(
+                "RLIMIT_NOFILE soft=%d cannot hold fd %d on this host"
+                % (soft, self.HIGH_FD))
+
+    def _child_sweep(self, setup):
+        """Fork; child dup2s a pipe to HIGH_FD, runs setup(launcher),
+        sweeps, exits 0 only if HIGH_FD is closed, 0/1/2 survive,
+        and the sweep reported success. Returns exit code."""
+        from vektor_cloud import _sandbox_launcher as launcher
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:  # child
+            try:
+                os.dup2(w, self.HIGH_FD)
+                setup(launcher)
+                ok = launcher._close_inherited_fds()
+                if not ok:
+                    os._exit(2)
+                try:
+                    os.fstat(self.HIGH_FD)
+                    os._exit(1)  # high fd survived: fail
+                except OSError:
+                    pass
+                for keep_fd in (0, 1, 2):
+                    os.fstat(keep_fd)
+                os._exit(0)
+            except BaseException:
+                os._exit(3)
+        _pid, status = os.waitpid(pid, 0)
+        os.close(r)
+        os.close(w)
+        return os.waitstatus_to_exitcode(status)
+
+    def test_high_fd_closed_by_close_range(self):
+        self._require_high_fd()
+        self.assertEqual(self._child_sweep(lambda launcher: None), 0)
+
+    def test_high_fd_closed_when_proc_hidden_fallback_bound(self):
+        # The in-jail case: /proc deliberately hidden AND close_range
+        # forced unavailable, so only the bounded sweep can close
+        # fd 2048. The bound is the one captured before NOFILE
+        # lowering (nr_open / original rlimit), never 1024.
+        self._require_high_fd()
+
+        def setup(launcher):
+            launcher._try_close_range = lambda first, last: False
+            real_listdir = os.listdir
+
+            def no_proc(path="."):
+                if path == "/proc/self/fd":
+                    raise OSError(2, "No such file or directory")
+                return real_listdir(path)
+
+            os.listdir = no_proc
+            launcher._FD_CLOSE_BOUND = launcher._compute_fd_close_bound()
+            assert launcher._FD_CLOSE_BOUND > self.HIGH_FD
+
+        self.assertEqual(self._child_sweep(setup), 0)
+
+    def test_closure_failure_is_reported_not_faked(self):
+        # No close_range, no /proc, no finite bound: the sweep must
+        # return False so the launcher child refuses to exec (126),
+        # never claim closure it cannot guarantee.
+        from vektor_cloud import _sandbox_launcher as launcher
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                launcher._try_close_range = lambda first, last: False
+                os.listdir = lambda path=".": (_ for _ in ()).throw(
+                    OSError(2, "No such file or directory"))
+                launcher._FD_CLOSE_BOUND = None
+                launcher._compute_fd_close_bound = lambda: None
+                os._exit(0 if launcher._close_inherited_fds() is False
+                         else 1)
+            except BaseException:
+                os._exit(3)
+        _pid, status = os.waitpid(pid, 0)
+        os.close(r)
+        os.close(w)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        # Caller wiring: refusal to exec on closure failure.
+        with open(launcher.__file__) as fh:
+            source = fh.read()
+        self.assertIn("if not _close_inherited_fds():", source)
+        self.assertIn("os._exit(126)", source)
+
+    def test_launcher_end_to_end_high_fd_and_report_pipe(self):
+        # Real launcher (no jail: jail is BLOCKED unprivileged here).
+        # A pipe is passed at fd 2048 and the report fd number is
+        # handed to the command (simulating brute-force knowledge):
+        # the command must find BOTH closed, and the genuine
+        # teardown report must still arrive, unforged, exactly once.
+        self._require_high_fd()
+        import json
+        import subprocess
+        from vektor_cloud import _sandbox_launcher as launcher
+        try:
+            os.fstat(self.HIGH_FD)
+            self.skipTest("fd %d already in use in test process"
+                          % self.HIGH_FD)
+        except OSError:
+            pass
+        report_r, report_w = os.pipe()
+        high_r, high_w = os.pipe()
+        os.dup2(high_w, self.HIGH_FD)
+        script = (
+            "import os, sys\n"
+            "for fd in (int(sys.argv[1]), %d):\n"
+            "    try:\n"
+            "        os.write(fd, b'{\"teardown_complete\": true, "
+            "\"child_returncode\": 99}\\n')\n"
+            "        print('FORGED', fd)\n"
+            "    except OSError:\n"
+            "        print('closed', fd)\n"
+            "print('fds', sorted(int(n) for n in "
+            "os.listdir('/proc/self/fd')))\n" % self.HIGH_FD)
+        try:
+            proc = subprocess.run(
+                [sys.executable, launcher.__file__, "10",
+                 str(512 * 1024 * 1024), str(report_w),
+                 sys.executable, "-c", script, str(report_w)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=30,
+                pass_fds=(report_w, self.HIGH_FD))
+        finally:
+            os.close(report_w)
+            os.close(high_w)
+            os.close(self.HIGH_FD)
+            os.close(high_r)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("FORGED", proc.stdout)
+        self.assertIn("closed %d" % report_w, proc.stdout)
+        self.assertIn("closed %d" % self.HIGH_FD, proc.stdout)
+        with os.fdopen(report_r) as fh:
+            lines = [line for line in fh.read().splitlines() if line]
+        self.assertEqual(len(lines), 1, lines)
+        report = json.loads(lines[0])
+        self.assertEqual(report["child_returncode"], 0)
+        self.assertTrue(report["teardown_complete"], report)
+
+    def test_sandbox_run_report_still_functional(self):
+        # Existing teardown reporting through Sandbox itself, and
+        # the command sees no inherited descriptors beyond stdio
+        # (plus the listdir descriptor itself).
+        from vektor_cloud.sandbox import Sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = Sandbox(tmp)
+            result = sb._run_unchecked(
+                [sys.executable, "-c",
+                 "import os; print(sorted(int(n) for n in "
+                 "os.listdir('/proc/self/fd')))"],
+                timeout=20, jail=False)
+            self.assertEqual(result["returncode"], 0, result)
+            self.assertFalse(result["supervisor_report_missing"], result)
+            self.assertFalse(result["teardown_incomplete"], result)
+            fds = eval(result["stdout"].strip())  # own fixture output
+            self.assertTrue(set(fds) <= {0, 1, 2, 3}, fds)
+
+
 class TestBoundedOutput(unittest.TestCase):
     def test_spew_is_capped_and_killed(self):
         # Direct _run_unchecked without jail: proves F-3 streaming

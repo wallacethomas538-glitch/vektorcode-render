@@ -57,10 +57,11 @@ _PROC_DIR = "/proc"
 _PIPE_DRAIN_S = 3
 
 # How long run() waits for the supervisor's JSON status report after
-# the launcher exits. The report fd is inherited by the command's
-# children, so a surviving descendant could hold it open — the read
-# is bounded, and a missing report is treated as an incomplete
-# teardown (fail closed), never as a clean run.
+# the launcher exits. The command child closes the report fd before
+# exec (F-2 complete fd closure in the launcher), so only the
+# supervisor holds the write end; the read is still bounded, and a
+# missing report is treated as an incomplete teardown (fail
+# closed), never as a clean run.
 _REPORT_READ_TIMEOUT_S = 2
 
 # Linux generic syscall numbers (x86_64 and aarch64 agree on these),
@@ -538,9 +539,23 @@ class Sandbox:
         cannot pass — no CAP_SYS_ADMIN, old kernel, no /proc, a
         broken jail — run() REFUSES: nothing executes and the caller
         gets ``containment_refused`` with the reason. See
-        vektor_cloud/containment.py and the remediation report for the
-        jail's real limits (it does not drop the server UID; it is
-        chroot + mount/net namespace, not seccomp or a cgroup).
+        vektor_cloud/containment.py and the remediation report.
+
+        Guaranteed jail boundary (launcher, command child): private
+        mount, network, PID, IPC, and UTS namespaces; chroot into a
+        tmpfs root with system dirs read-only and the workspace at
+        /work; no /proc; complete inherited-descriptor closure
+        (the supervisor report pipe never reaches the command);
+        all capabilities dropped; ``NO_NEW_PRIVS``; and a seccomp
+        denylist (kill/ptrace/keyctl/bpf/io_uring/mount/module and
+        friends return EPERM). Any step failing refuses the run.
+
+        NOT guaranteed: UID separation. The command drops to a
+        dedicated UID/GID only when the host provisions
+        ``VEKTORCODE_SANDBOX_UID``/``VEKTORCODE_SANDBOX_GID``;
+        unset, it runs as the server UID inside the boundary above.
+        There is also no cgroup: aggregate bounds are the tree
+        watchdog plus per-process rlimits, not a kernel cgroup cap.
         """
         status = containment.status(self._probe_runner)
         if not status.get("available"):
@@ -717,10 +732,10 @@ class Sandbox:
         err = bytes(retained["err"]).decode("utf-8", "replace")
         output_overflow = overflow.is_set()
         # The launcher's status report: one JSON line on the report
-        # pipe. Bounded read — a surviving descendant could hold the
-        # write end open, so never wait on it unboundedly. A missing
-        # report is treated as an incomplete teardown, never as a
-        # clean run.
+        # pipe (write end held only by the supervisor; the command
+        # child closed it pre-exec, F-2). Bounded read regardless:
+        # a missing report is treated as an incomplete teardown,
+        # never as a clean run.
         report = None
         try:
             ready, _, _ = select.select([report_r], [], [],
