@@ -25,6 +25,12 @@ _LAUNCHER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 MAX_WRITE_CHARS = 20000
 MAX_READ_CHARS = 8000
 MAX_OUTPUT_CHARS = 4000
+# F-3: hard streaming caps. Retained bytes per stream and total
+# bytes before the tree is killed for spewing.
+MAX_RETAINED_OUTPUT_BYTES = 65536
+MAX_STREAMED_OUTPUT_BYTES = 1048576
+# F-19: aggregate process-count cap for one command tree.
+MAX_TREE_PROCESSES = 128
 DEFAULT_TIMEOUT = 120
 
 # F5: per-command resource caps. Render's free tier gives the whole
@@ -384,7 +390,8 @@ def _watch_tree(pgid: int, root_pid: int, mem_cap_bytes: int,
                 cpu_budget_seconds: float, stop: threading.Event,
                 mem_breach: threading.Event, cpu_breach: threading.Event,
                 watchdog_failed: threading.Event,
-                seen: set | None = None) -> None:
+                seen: set | None = None,
+                proc_breach: threading.Event | None = None) -> None:
     """Poll the process tree's aggregate RSS and CPU; kill past a cap.
 
     Members are the process group plus descendants by ancestry, so a
@@ -426,6 +433,11 @@ def _watch_tree(pgid: int, root_pid: int, mem_cap_bytes: int,
                 info = procs.get(pid)
                 if info is not None:
                     seen.add((pid, info["starttime"]))
+        if len(members) > MAX_TREE_PROCESSES:
+            if proc_breach is not None:
+                proc_breach.set()
+            _kill_tree(pgid, root_pid)
+            return
         rss = sum(procs[pid]["rss_bytes"] for pid in members
                   if pid in procs)
         cpu = sum(procs[pid]["cpu_seconds"] for pid in members
@@ -439,13 +451,20 @@ def _watch_tree(pgid: int, root_pid: int, mem_cap_bytes: int,
             _kill_tree(pgid, root_pid)
             return
 
-# Env keys ending with any of these (case-insensitive) are scrubbed before
-# a child process runs. Keys never leave the parent process.
-# NOTE: the app's own provider keys end in _KEYS (GEMINI_KEYS, GROQ_KEYS,
-# ...) and SUPABASE_KEY ends in _KEY — both suffixes must stay listed here,
-# or an approved shell command can dump live keys with `env`.
+# Environment allowlist (Step 6 F-4): deny by default. The old
+# suffix denylist leaked AWS_ACCESS_KEY_ID, DATABASE_URL,
+# COMPOSIO_MCP_URL, *_CREDENTIALS, *_AUTH, *_DSN and any future
+# credential name. Only these keys may reach a command; HOME/TMPDIR
+# are set explicitly by _scrubbed_env, never inherited.
+_ENV_ALLOWLIST = frozenset({
+    "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
+    "PYTHONIOENCODING", "PYTHONUTF8",
+})
+# Kept for the containment canary's leak check and any external
+# importers; the allowlist above is the actual boundary.
 _SCRUB_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD",
-                    "_KEYS", "_KEY")
+                    "_KEYS", "_KEY", "_CREDENTIALS", "_AUTH",
+                    "_COOKIE", "_DSN", "_URL", "_ID")
 
 
 class SandboxEscape(Exception):
@@ -492,14 +511,16 @@ class Sandbox:
             return f.read(max_chars)
 
     def _scrubbed_env(self, extra_env: dict | None) -> dict:
+        # Allowlist only (F-4): nothing else from os.environ or
+        # extra_env reaches the command, whatever it is named.
         env = {k: v for k, v in os.environ.items()
-               if not k.upper().endswith(_SCRUB_SUFFIXES)}
+               if k in _ENV_ALLOWLIST}
+        env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+        env["HOME"] = "/work"
+        env["TMPDIR"] = "/tmp"
         if extra_env:
-            # Scrub extra_env with the same suffixes: it is merged
-            # AFTER the os.environ scrub, so without this a caller
-            # could reintroduce a live key through extra_env.
             env.update({k: v for k, v in extra_env.items()
-                        if not k.upper().endswith(_SCRUB_SUFFIXES)})
+                        if k in _ENV_ALLOWLIST})
         return env
 
     def run(self, cmd: list, timeout: int = DEFAULT_TIMEOUT,
@@ -612,7 +633,7 @@ class Sandbox:
         try:
             proc = subprocess.Popen(
                 launcher_cmd, cwd=self._root, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True, env=env,
+                stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=env,
                 start_new_session=True, pass_fds=(report_w,))
         except Exception:
             if jail_dir:
@@ -627,68 +648,74 @@ class Sandbox:
         stop = threading.Event()
         mem_breach = threading.Event()
         cpu_breach = threading.Event()
+        proc_breach = threading.Event()
         watchdog_failed = threading.Event()
         seen: set = set()
         monitor = threading.Thread(
             target=_watch_tree,
             args=(proc.pid, proc.pid, SANDBOX_MAX_MEMORY_BYTES,
                   cpu_limit, stop, mem_breach, cpu_breach,
-                  watchdog_failed, seen),
+                  watchdog_failed, seen, proc_breach),
             daemon=True)
         monitor.start()
+        # Bounded streaming output (F-3): reader threads retain at
+        # most MAX_RETAINED_OUTPUT_BYTES per stream; total spew past
+        # MAX_STREAMED_OUTPUT_BYTES kills the tree. Parent RAM is
+        # never proportional to command output.
+        retained = {"out": bytearray(), "err": bytearray()}
+        streamed = {"out": 0, "err": 0}
+        overflow = threading.Event()
+
+        def _reader(stream, key):
+            try:
+                while True:
+                    chunk = stream.read1(65536) if hasattr(
+                        stream, "read1") else stream.read(65536)
+                    if not chunk:
+                        return
+                    streamed[key] += len(chunk)
+                    room = MAX_RETAINED_OUTPUT_BYTES - len(retained[key])
+                    if room > 0:
+                        retained[key] += chunk[:room]
+                    if (streamed["out"] + streamed["err"]
+                            > MAX_STREAMED_OUTPUT_BYTES
+                            and not overflow.is_set()):
+                        overflow.set()
+                        _kill_tree(proc.pid, proc.pid)
+            except (OSError, ValueError):
+                return
+
+        readers = [threading.Thread(target=_reader, args=(proc.stdout, "out"), daemon=True),
+                   threading.Thread(target=_reader, args=(proc.stderr, "err"), daemon=True)]
+        for reader in readers:
+            reader.start()
         timed_out = False
         returncode = None
         try:
-            out, err = proc.communicate(timeout=timeout)
-            returncode = proc.returncode
-        except subprocess.TimeoutExpired as e:
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
             _kill_tree(proc.pid, proc.pid)
-            # Bounded drain: an escaped descendant may hold a pipe
-            # write-end open, and communicate() would wait for EOF
-            # forever (the F5 probe: a 3s timeout blocked 20s+).
-            # Give the pipes a short grace period, then stop waiting,
-            # reap the direct child, and return. The reader threads
-            # inside communicate() are daemon threads; one per pipe
-            # may linger until the escaped descendant exits — the
-            # handler thread itself returns regardless.
             try:
-                out, err = proc.communicate(timeout=_PIPE_DRAIN_S)
-            except subprocess.TimeoutExpired as e2:
-                out = e2.stdout if isinstance(e2.stdout, str) else (
-                    e.stdout if isinstance(e.stdout, str) else "")
-                err = e2.stderr if isinstance(e2.stderr, str) else (
-                    e.stderr if isinstance(e.stderr, str) else "")
+                proc.wait(timeout=_PIPE_DRAIN_S + 2)
+            except subprocess.TimeoutExpired:
                 try:
-                    proc.wait(timeout=5)
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
-                    # Last resort: the supervisor is not exiting
-                    # (its teardown is stuck). SIGKILL it directly:
-                    # it is our own unreaped child, so its pid
-                    # cannot have been reused. Anything it was still
-                    # reaping may survive, and the missing report
-                    # says so.
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    try:
-                        proc.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        pass
-                for stream in (proc.stdout, proc.stderr):
-                    try:
-                        if stream is not None:
-                            stream.close()
-                    except Exception:
-                        pass
-            # The timeout sentinel stays -1 (the run_shell contract):
-            # the process itself died by SIGKILL from the group kill,
-            # but callers distinguish "timed out" by this value.
+                    pass
             returncode = -1
             timed_out = True
         finally:
             stop.set()
             monitor.join(timeout=2)
+            for reader in readers:
+                reader.join(timeout=1)
+        out = bytes(retained["out"]).decode("utf-8", "replace")
+        err = bytes(retained["err"]).decode("utf-8", "replace")
+        output_overflow = overflow.is_set()
         # The launcher's status report: one JSON line on the report
         # pipe. Bounded read — a surviving descendant could hold the
         # write end open, so never wait on it unboundedly. A missing
@@ -754,7 +781,9 @@ class Sandbox:
                 "tree_cpu_killed": cpu_breach.is_set(),
                 "watchdog_failed": watchdog_failed.is_set(),
                 "teardown_incomplete": teardown_incomplete,
-                "supervisor_report_missing": report_missing}
+                "supervisor_report_missing": report_missing,
+                "tree_process_killed": proc_breach.is_set(),
+                "output_overflow_killed": output_overflow}
 
     def list_files(self) -> list:
         """Audit helper for the verifier: all files under root, relative."""

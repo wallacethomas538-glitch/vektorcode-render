@@ -103,6 +103,9 @@ _SYS_PIDFD_SEND_SIGNAL = 424
 # read host files" comes from chroot + mount namespace, not from
 # privilege separation. Documented in the remediation report.
 _CLONE_NEWNS = 0x00020000
+_CLONE_NEWUTS = 0x04000000
+_CLONE_NEWIPC = 0x08000000
+_CLONE_NEWPID = 0x20000000
 _CLONE_NEWNET = 0x40000000
 _MS_RDONLY = 1
 _MS_BIND = 4096
@@ -149,9 +152,19 @@ def _mountinfo_entries():
     entries = []
     for line in lines:
         fields = line.split()
-        if len(fields) < 6:
-            continue
-        mountpoint = fields[4].replace("\\040", " ")
+        # Fail closed (Step 6 F-6): a real mountinfo line always has
+        # >=10 fields and a " - " separator before the fstype. Any
+        # malformed line means the mount table cannot be trusted --
+        # a skipped nested submount would never be remounted RO or
+        # verified. Return None so every caller refuses.
+        if len(fields) < 10 or "-" not in fields[6:]:
+            return None
+        if not fields[0].isdigit():
+            return None
+        mountpoint = (fields[4].replace("\\040", " ")
+                      .replace("\\011", "\t")
+                      .replace("\\012", "\n")
+                      .replace("\\134", "\\"))
         entries.append((fields[0], mountpoint,
                         set(fields[5].split(","))))
     return entries
@@ -236,8 +249,9 @@ def _jail(root):
     if not root or not os.path.isdir(root):
         return "jail directory is missing: %r" % (root,)
     libc = _libc()
-    if libc.unshare(_CLONE_NEWNS | _CLONE_NEWNET) != 0:
-        return "unshare(mount+net) failed: errno %d" % ctypes.get_errno()
+    if libc.unshare(_CLONE_NEWNS | _CLONE_NEWNET | _CLONE_NEWIPC
+                    | _CLONE_NEWUTS | _CLONE_NEWPID) != 0:
+        return "unshare(mount+net+ipc+uts+pid) failed: errno %d" % ctypes.get_errno()
     # Keep a handle on the host /proc for the supervisor (teardown
     # needs it) before the chroot hides /proc from everything else.
     global _PROC_DIR_FD
@@ -636,6 +650,98 @@ def _drop_capabilities(last_cap):
     return libc.syscall(capset, ctypes.byref(hdr), ctypes.byref(data)) == 0
 
 
+# --- Seccomp denylist (Step 6 F-1/F-20) ------------------------------
+# The PID namespace stops the command signalling host processes;
+# seccomp additionally removes the dangerous syscall surface
+# (kill/ptrace/keyctl/bpf/io_uring/mount/module/time) inside the
+# jail. Denylist, not allowlist: a general shell needs a wide
+# syscall set. Applied in the command child after cap drop, before
+# exec; any failure is fatal (fail closed). Architecture is
+# validated inside the filter; unknown arch = no filter = refuse.
+_PR_SET_SECCOMP = 22
+_SECCOMP_MODE_FILTER = 2
+_SECCOMP_RET_ALLOW = 0x7FFF0000
+_SECCOMP_RET_ERRNO = 0x00050000
+_AUDIT_ARCH = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}
+_DENIED_SYSCALLS = {
+    # kill tkill tgkill ptrace process_vm_{readv,writev} keyctl
+    # add_key request_key bpf io_uring_{setup,enter,register} mount
+    # umount2 pivot_root chroot unshare setns reboot kexec_load
+    # kexec_file_load {f,}init_module delete_module acct swapon
+    # swapoff quotactl settimeofday clock_settime adjtimex
+    # perf_event_open userfaultfd {open,name}_by_handle_at clone3
+    # move_mount open_tree fsopen fsmount fspick
+    "x86_64": (62, 200, 234, 101, 310, 311, 250, 248, 249, 321,
+               425, 426, 427, 165, 166, 155, 161, 272, 308, 169,
+               246, 320, 313, 175, 176, 163, 167, 168, 179, 164,
+               227, 159, 298, 323, 304, 303, 435, 429, 428, 430,
+               431, 432),
+    "aarch64": (129, 130, 131, 117, 270, 271, 219, 217, 218, 280,
+                425, 426, 427, 40, 39, 41, 51, 97, 268, 142,
+                104, 294, 273, 105, 106, 89, 224, 225, 60, 170,
+                112, 171, 241, 282, 265, 264, 435, 429, 428,
+                430, 431, 432),
+}
+
+
+def _install_seccomp():
+    """Install the denylist filter. True on success, False refuse."""
+    machine = os.uname().machine
+    arch = _AUDIT_ARCH.get(machine)
+    denied = _DENIED_SYSCALLS.get(machine)
+    if arch is None or not denied:
+        return False
+    # BPF: load arch (offset 4), mismatch -> EPERM; load nr (0);
+    # each denied nr -> EPERM; else ALLOW. seccomp_data layout:
+    # nr@0, arch@4. Opcodes: LD_W_ABS=0x20, JEQ_K=0x15, RET_K=0x06.
+    class _Filter(ctypes.Structure):
+        _fields_ = [("code", ctypes.c_uint16), ("jt", ctypes.c_uint8),
+                    ("jf", ctypes.c_uint8), ("k", ctypes.c_uint32)]
+
+    class _Prog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort),
+                    ("filter", ctypes.POINTER(_Filter))]
+
+    insns = [_Filter(0x20, 0, 0, 4),
+             _Filter(0x15, 1, 0, arch),
+             _Filter(0x06, 0, 0, _SECCOMP_RET_ERRNO | errno.EPERM),
+             _Filter(0x20, 0, 0, 0)]
+    for nr in denied:
+        insns.append(_Filter(0x15, 0, 1, nr))
+        insns.append(_Filter(0x06, 0, 0,
+                             _SECCOMP_RET_ERRNO | errno.EPERM))
+    insns.append(_Filter(0x06, 0, 0, _SECCOMP_RET_ALLOW))
+    arr = (_Filter * len(insns))(*insns)
+    prog = _Prog(len(insns), arr)
+    libc = _libc()
+    if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        return False
+    return libc.prctl(_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER,
+                      ctypes.byref(prog), 0, 0) == 0
+
+
+def _close_inherited_fds(keep=(0, 1, 2)):
+    """Close every fd above stderr in the command child (F-2).
+
+    The supervisor report pipe and the pre-chroot /proc descriptor
+    must never reach the command: a brute-forced report fd lets a
+    hostile command forge teardown evidence. Sweep /proc/self/fd
+    when available (pre-chroot there is no /proc in the jail, so
+    fall back to a bounded range close)."""
+    try:
+        names = os.listdir("/proc/self/fd")
+        fds = [int(n) for n in names if n.isdigit()]
+    except OSError:
+        fds = list(range(3, 1024))
+    for fd in fds:
+        if fd in keep:
+            continue
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def main(argv):
     cpu_seconds = int(argv[1])
     mem_bytes = int(argv[2])
@@ -654,12 +760,25 @@ def main(argv):
     # Bound file writes and disable core dumps: a command cannot fill
     # the disk with a single file (RLIMIT_FSIZE) and cannot dump memory
     # to a core file. Both are per-process and inherited.
+    # Fail closed on every limit (F-8/F-19): a limit that cannot be
+    # set means the command does not run. NPROC bounds fork bombs
+    # per real UID; NOFILE bounds fd exhaustion. The aggregate
+    # process-count watchdog in sandbox.py is the second layer.
     try:
         resource.setrlimit(resource.RLIMIT_FSIZE,
                            (SANDBOX_MAX_FILE_BYTES, SANDBOX_MAX_FILE_BYTES))
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    except (ValueError, OSError):  # pragma: no cover - platform limits
-        pass
+        if hasattr(resource, "RLIMIT_NOFILE"):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
+        if hasattr(resource, "RLIMIT_NPROC"):
+            _soft, _hard = resource.getrlimit(resource.RLIMIT_NPROC)
+            _cap = 512 if _hard == resource.RLIM_INFINITY else min(512, _hard)
+            resource.setrlimit(resource.RLIMIT_NPROC, (_cap, _cap))
+    except (ValueError, OSError):
+        sys.stderr.write(
+            "sandbox supervisor unavailable: cannot set resource "
+            "limits; command not run\n")
+        return 2
     try:
         ret = _libc().prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
     except (AttributeError, OSError):
@@ -691,8 +810,26 @@ def main(argv):
             os.setsid()
         except OSError:
             pass
-        if jail_root and not _drop_capabilities(last_cap):
-            os._exit(126)  # fail closed: never exec with mount caps
+        _close_inherited_fds()  # F-2: report fd never reaches command
+        if jail_root:
+            # Optional dedicated-UID drop (F-1): VEKTORCODE_SANDBOX_UID
+            # / _GID name a nobody-like user on a privileged host.
+            # Unset = keep server UID; PID namespace + seccomp are
+            # the boundary then (documented, not faked).
+            _uid = os.environ.pop("VEKTORCODE_SANDBOX_UID", "")
+            _gid = os.environ.pop("VEKTORCODE_SANDBOX_GID", "")
+            if _uid:
+                try:
+                    os.setgroups([])
+                    if _gid:
+                        os.setgid(int(_gid))
+                    os.setuid(int(_uid))
+                except (OSError, ValueError):
+                    os._exit(126)
+            if not _drop_capabilities(last_cap):
+                os._exit(126)  # fail closed: never exec with mount caps
+            if not _install_seccomp():
+                os._exit(126)  # fail closed: no seccomp, no exec
         try:
             os.execvp(cmd[0], cmd)
         except OSError:

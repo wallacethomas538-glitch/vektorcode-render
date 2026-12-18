@@ -112,7 +112,8 @@ def ollama_model() -> str:
 def _post_json(url, body, headers, timeout=30):
     req = urllib.request.Request(
         url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    from vektor_cloud.egress import guarded_urlopen
+    with guarded_urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -130,7 +131,8 @@ def _call_provider(provider, key, prompt):
         url = free_providers.text_url("POLLINATIONS") + quote(prompt)
         from vektor_cloud.egress import guard_url
         guard_url(url)
-        with urllib.request.urlopen(url, timeout=60) as resp:
+        from vektor_cloud.egress import guarded_urlopen
+        with guarded_urlopen(url, timeout=60) as resp:
             return resp.read().decode("utf-8").strip() or None
     url = free_providers.text_url(provider)
     if not url:

@@ -87,7 +87,8 @@ _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 # Directory names that hold key material. Any path with one of these
 # components is treated as secret-bearing (Big Chat P0-4).
-_SECRET_DIR_NAMES = frozenset({".ssh", ".aws", ".gnupg"})
+_SECRET_DIR_NAMES = frozenset({".ssh", ".aws", ".gnupg", "secrets",
+                               ".secrets", ".config/gcloud"})
 # Staged-approval lifetime — mirrors the shell approval TTL in app.py.
 STAGED_TTL_SECONDS = 600
 # Chat auto-dispatch only fires on confident routes; below this the
@@ -98,10 +99,18 @@ CHAT_DISPATCH_MIN_CONFIDENCE = 0.6
 # contents); every other bot is denied outright. Matched case-insensitively
 # against the file NAME (not the full path).
 _SECRET_NAME_PATTERNS = (
-    r"^\.env($|\..*)", r".*\.env$", r".*secret.*", r".*credential.*",
-    r".*passwd.*", r".*password.*", r".*\.pem$", r".*\.key$",
-    r"^id_rsa.*", r"^id_ed25519.*", r"^\.netrc$", r"^auth\.json$",
-    r".*api[_-]?key.*", r".*access[_-]?token.*", r".*private[_-]?key.*",
+    r"^\.env($|\..*)", r".*\.env$", r"^\.envrc$", r".*secret.*",
+    r".*credential.*", r".*passwd.*", r".*password.*", r".*\.pem$",
+    r".*\.key$", r"^id_(rsa|ed25519|ecdsa|dsa).*", r"^\.netrc$",
+    r"^auth\.json$", r".*api[_-]?key.*", r".*access[_-]?token.*",
+    r".*private[_-]?key.*",
+    # Step 6 F-15: app DB / settings / credential stores. The app DB
+    # holds settings incl. meta_access_token and receipts; no bot
+    # reads it, Vault stat only.
+    r".*\.db($|-.*)", r".*\.sqlite3?($|-.*)", r".*\.p12$",
+    r".*\.pfx$", r"^\.npmrc$", r"^token\.json$", r"^wallet\.dat$",
+    r".*\.sql$", r"^\.git-credentials$", r"^\.dockercfg$",
+    r".*\.kdbx$", r"^.*\.keystore$", r"^.*\.jks$",
 )
 _SECRET_NAME_RE = re.compile("|".join(_SECRET_NAME_PATTERNS), re.IGNORECASE)
 
@@ -192,7 +201,7 @@ def is_secret_path(path) -> bool:
     try:
         return _is_secret_resolved(given.resolve())
     except (OSError, RuntimeError):
-        return False
+        return True  # fail closed (F-23): unresolvable = secret
 
 
 def _redact_detail(detail):

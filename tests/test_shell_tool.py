@@ -258,7 +258,9 @@ class ShellToolTest(unittest.TestCase):
             self.assertNotIn("GEMINI_KEYS", env)
             self.assertNotIn("gemini_keys", env)
             self.assertNotIn("SUPABASE_KEY", env)
-            self.assertEqual(env.get("MY_OK_VAR"), "fine")
+            # F-4 allowlist: non-allowlisted names never pass,
+            # however harmless they look.
+            self.assertNotIn("MY_OK_VAR", env)
             self.assertEqual(env.get("PATH"), "/custom/bin")
 
     def test_output_capped(self):

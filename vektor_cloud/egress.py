@@ -153,3 +153,76 @@ def vektor_http(**kwargs):
     """
     from vektor_cloud.vektorbot_http import SafeHTTP
     return SafeHTTP(VEKTOR_EGRESS_ALLOWLIST, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Redirect-guarded opener (Step 6 F-14). Raw urllib follows redirects
+# without re-validating the target, so an allowlisted provider that
+# redirects to an attacker host would carry the request (and, by
+# default, its Authorization header) off-list. guarded_urlopen
+# validates the initial URL AND every redirect hop with guard_url,
+# caps hops, and strips Authorization when the host changes.
+# ---------------------------------------------------------------------------
+import urllib.error as _urlerror
+import urllib.request as _urlrequest
+from urllib.parse import urljoin as _urljoin
+
+MAX_REDIRECT_HOPS = 5
+_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+
+
+class _NoRedirect(_urlrequest.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # surface the 3xx; guarded_urlopen re-validates
+
+
+def guarded_urlopen(request, timeout=None, extra_hosts=None):
+    """urlopen with per-hop egress validation. Raises EgressBlocked
+    for any hop off the allowlist (extra_hosts additive, e.g. a
+    Wallace-configured Supabase/Meta host named at the call site --
+    never a runtime-mutable allowlist)."""
+    if isinstance(request, str):
+        request = _urlrequest.Request(request)
+    opener = _urlrequest.build_opener(_NoRedirect)
+    current = request
+    for hop in range(MAX_REDIRECT_HOPS + 1):
+        guard_url(current.full_url, extra_hosts=extra_hosts)
+        try:
+            return opener.open(current, timeout=timeout)
+        except _urlerror.HTTPError as exc:
+            if exc.code not in _REDIRECT_CODES:
+                raise
+            location = exc.headers.get("Location") if exc.headers else None
+            if not location or hop == MAX_REDIRECT_HOPS:
+                raise
+            new_url = _urljoin(current.full_url, location)
+            # Validate BEFORE following; a blocked hop never opens.
+            guard_url(new_url, extra_hosts=extra_hosts)
+            # No downgrade: a public provider may not redirect into
+            # loopback (allowlisted only for local Ollama) or from
+            # https to http.
+            _old, _new = urlsplit(current.full_url), urlsplit(new_url)
+            _loop = ("localhost", "127.0.0.1", "::1")
+            if ((_new.hostname or "") in _loop
+                    and (_old.hostname or "") not in _loop):
+                raise EgressBlocked(
+                    "Redirect to loopback refused")
+            if _old.scheme == "https" and _new.scheme != "https":
+                raise EgressBlocked("Redirect scheme downgrade refused")
+            headers = dict(current.headers)
+            old_host = (urlsplit(current.full_url).hostname or "").lower()
+            new_host = (urlsplit(new_url).hostname or "").lower()
+            if new_host != old_host:
+                headers = {k: v for k, v in headers.items()
+                           if k.lower() != "authorization"}
+            method = current.get_method()
+            data = current.data
+            if exc.code == 303 or (exc.code in (301, 302)
+                                   and method == "POST"):
+                method, data = "GET", None
+                headers = {k: v for k, v in headers.items()
+                           if k.lower() not in ("content-type",
+                                                "content-length")}
+            current = _urlrequest.Request(new_url, data=data,
+                                          headers=headers,
+                                          method=method)

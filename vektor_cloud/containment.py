@@ -16,7 +16,7 @@ canary through the exact same execution path the real command takes
    workspace (filesystem boundary).
 3. The canary CANNOT reach a TCP listener the parent opened on
    127.0.0.1 (network boundary — hermetic, no internet needed).
-4. No secret-suffixed environment variables reached the child.
+4. Only allowlisted environment variables reached the child (F-4).
 
 If any check fails — including "the probe could not run at all" — the
 status is unavailable, ``Sandbox.run`` refuses, and the app returns a
@@ -24,8 +24,10 @@ sanitized refusal. The probe result is cached per process; tests can
 reset it with ``reset()``.
 
 Never claim isolation the implementation does not enforce: the jail
-keeps the server UID (no privilege drop), relies on chroot + mount
-namespace (not seccomp/cgroups), and needs CAP_SYS_ADMIN. Those limits
+keeps the server UID unless VEKTORCODE_SANDBOX_UID names a dedicated
+user, relies on chroot + mount/net/ipc/uts/pid namespaces + seccomp
+denylist (not cgroups), and needs CAP_SYS_ADMIN. On Render it
+refuses (Path A: shell disabled fail-closed). Those limits
 are stated in the launcher and in the remediation report, and the
 probe is what decides whether the boundary is real on this host.
 """
@@ -80,10 +82,11 @@ except OSError as exc:
     result["net_errno"] = exc.errno or -1
 finally:
     sock.close()
+_ALLOWED_ENV = {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
+                "PYTHONIOENCODING", "PYTHONUTF8", "HOME", "TMPDIR",
+                "PWD", "OLDPWD", "SHLVL", "_"}
 result["env_leak"] = sorted(
-    key for key in os.environ
-    if key.upper().endswith(("_API_KEY", "_TOKEN", "_SECRET",
-                             "_PASSWORD", "_KEYS", "_KEY")))
+    key for key in os.environ if key not in _ALLOWED_ENV)
 print(json.dumps(result))
 """
 
@@ -162,7 +165,10 @@ def _probe(run_fn) -> dict:
         listener.settimeout(0.5)
         command = [sys.executable, "-c", _CANARY_SOURCE,
                    marker_path, str(port)]
-        result = run_fn(command, 30)
+        try:
+            result = run_fn(command, 30)
+        except Exception as exc:  # F-21a: probe failure = unavailable
+            return _fail(f"probe execution failed: {exc}", checks)
         listener.settimeout(0.2)
         try:
             conn, _addr = listener.accept()
@@ -209,7 +215,7 @@ def _boundary_problem(data: dict, leaked: bool):
         (leaked,
          "parent listener accepted a sandbox connection"),
         (data.get("env_leak"),
-         "secret-suffixed environment variables reached the sandbox: %s"
+         "non-allowlisted environment variables reached the sandbox: %s"
          % ", ".join((data.get("env_leak") or [])[:5])),
     )
     for problem, reason in checks:

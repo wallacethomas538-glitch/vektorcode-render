@@ -2,7 +2,9 @@
 """VektorCode dashboard: dependency-free local control plane."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64, hashlib, hmac, json, os, secrets, sqlite3, threading, time, uuid
-from urllib.request import Request, urlopen
+from urllib.request import Request
+# F-14: every outbound call re-validates redirect hops.
+from vektor_cloud.egress import guarded_urlopen as urlopen
 from urllib.parse import urlencode, unquote, urlparse, parse_qs
 import re
 from urllib.error import HTTPError, URLError
@@ -2474,9 +2476,9 @@ class Handler(BaseHTTPRequestHandler):
             redirect = os.environ.get("META_REDIRECT_URI", public_base(self) + "/api/meta/callback")
             token_url = "https://graph.facebook.com/v24.0/oauth/access_token?" + urlencode({"client_id":os.environ["META_APP_ID"],"client_secret":os.environ["META_APP_SECRET"],"redirect_uri":redirect,"code":code})
             try:
-                with urlopen(Request(token_url), timeout=20) as response: token = json.loads(response.read())
+                with urlopen(Request(token_url), timeout=20, extra_hosts={"graph.facebook.com"}) as response: token = json.loads(response.read())
                 access_token = token["access_token"]
-                with urlopen(Request("https://graph.facebook.com/me?" + urlencode({"fields":"id,name,email","access_token":access_token})), timeout=20) as response: profile = json.loads(response.read())
+                with urlopen(Request("https://graph.facebook.com/me?" + urlencode({"fields":"id,name,email","access_token":access_token})), timeout=20, extra_hosts={"graph.facebook.com"}) as response: profile = json.loads(response.read())
                 self.save_setting("meta_profile", {"id":profile.get("id"),"name":profile.get("name"),"email":profile.get("email")})
                 self.save_setting("meta_access_token", access_token)
                 receipt("meta_login", {"id":profile.get("id"),"name":profile.get("name")}, True, True)
@@ -3176,7 +3178,7 @@ class Handler(BaseHTTPRequestHandler):
                         key = os.environ.get(key_env)
                     if key and pid != "local": headers["Authorization"]="Bearer "+key.split(",")[0].strip()
                     req=Request(target,headers=headers,method="GET")
-                    with urlopen(req,timeout=8): pass
+                    with urlopen(req,timeout=8): pass  # guarded: off-list target raises before key is sent
                     results.append({"id":pid,"provider":name,"status":"online","configured":True,"latency_ms":round((time.time()-started)*1000),"error_rate":"0%","uptime":"reachable"})
                 except HTTPError as exc:
                     # Any HTTP response proves the endpoint is reachable. Chat

@@ -993,7 +993,7 @@ class _FakeResp:
 def test_supabase_delete_url_single_encoded(monkeypatch):
     seen = {}
 
-    def fake_urlopen(req, timeout=None):
+    def fake_urlopen(req, timeout=None, extra_hosts=None):
         seen["url"] = req.full_url
         seen["method"] = req.get_method()
         return _FakeResp(b"[]")
@@ -1008,7 +1008,7 @@ def test_supabase_delete_url_single_encoded(monkeypatch):
 
 
 def test_supabase_delete_reports_actual_removal(monkeypatch):
-    def fake_urlopen(req, timeout=None):
+    def fake_urlopen(req, timeout=None, extra_hosts=None):
         return _FakeResp(b"[]")  # no rows came back: nothing was deleted
 
     monkeypatch.setattr(_storage, "urlopen", fake_urlopen)

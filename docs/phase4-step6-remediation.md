@@ -1,0 +1,42 @@
+# VektorBots Phase 4 — Step 6 remediation (Dec 18, 2026)
+
+Base: main 46083ba. Branch: fix/phase4-step6-remediation.
+HOLD remains: no merge, deploy, release, or sale from this branch.
+Wallace final authority; Big Chat review + Mewsa independent test owed.
+
+## Fixed in code
+- F-1: PID + IPC + UTS namespaces added to mount/net unshare (command
+  is PID 1 in its namespace; host pids unsignalable), seccomp denylist
+  (kill/ptrace/keyctl/bpf/io_uring/mount/module/time/clone3...),
+  optional dedicated-UID drop via VEKTORCODE_SANDBOX_UID/_GID.
+- F-2: command child sweeps all inherited fds > stderr before exec;
+  supervisor report pipe and /proc descriptor never reach it.
+- F-3: bounded streaming output (64 KiB retained/stream, tree killed
+  past 1 MiB total spew); parent RAM not proportional to output.
+- F-4: environment allowlist (PATH/LANG/TERM/TZ/...), deny by
+  default; canary leak check is allowlist-based.
+- F-6: mountinfo parser fail-closed on any malformed line;
+  \040/\011/\012/\134 unescaping.
+- F-14: guarded_urlopen validates every redirect hop (app provider
+  paths, Meta OAuth named host, Supabase configured host,
+  free_cascade), strips Authorization cross-host, refuses loopback
+  and scheme downgrades. No host added to the egress allowlist.
+- F-15: secret guard denies app DB (.db/.sqlite), .envrc, id_ecdsa,
+  .p12/.pfx, .npmrc, token.json, secrets/ dir, wallet.dat, .sql,
+  .git-credentials, .kdbx/.keystore/.jks; resolve error fails closed.
+- F-19: RLIMIT_NPROC (<=512) + RLIMIT_NOFILE 256, all rlimits
+  fail-closed, aggregate tree process-count cap 128 in watchdog.
+- F-21a: probe exceptions return unavailable in-module.
+
+## Not faked / remaining
+- Path A (Render): shell stays disabled fail-closed — unprivileged
+  unshare refuses at staging. That is the supported Render posture.
+- Path B (privileged Linux host): code now establishes the stronger
+  boundary, but runtime proof on a privileged host is NOT TESTED
+  here (VM unprivileged, real-jail tests skip/BLOCKED). Dedicated
+  UID drop needs the host to provision the user and workspace
+  ownership; unset UID = server UID + PID ns + seccomp.
+- Cgroup aggregate memory/disk quota: not implemented (watchdog +
+  rlimits + process cap are the bounds).
+- F-10/F-11 (shared principal, audit forgery), F-17/F-18 (ClamAV
+  hermeticity, CI sudo coverage): outside this fix scope, still owed.

@@ -15,7 +15,8 @@ import time
 import uuid
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request
+from vektor_cloud.egress import guarded_urlopen as urlopen
 
 SETTINGS_TABLE = "vektor_settings"
 SESSIONS_TABLE = "vektor_sessions"
@@ -587,7 +588,9 @@ class SupabaseStore:
         data = None if payload is None else json.dumps(payload).encode()
         req = Request(endpoint, data=data, headers=headers, method=method)
         try:
-            with urlopen(req, timeout=timeout) as response:
+            _host = (urlsplit(self.url).hostname or "").lower()
+            with urlopen(req, timeout=timeout,
+                         extra_hosts={_host} if _host else None) as response:
                 raw = response.read()
         except HTTPError as exc:
             detail = ""

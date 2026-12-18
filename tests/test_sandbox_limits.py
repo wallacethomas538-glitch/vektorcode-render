@@ -336,30 +336,13 @@ class ResourceLimitTest(unittest.TestCase):
         self.assertLess(elapsed, 10, res)
 
     def test_timeout_sentinel_when_supervisor_stuck(self):
-        # F5 (follow-up 6): the -1 sentinel. A live supervisor
-        # always exits within its 3s teardown bound, so there is
-        # no deterministic live trigger for a stuck supervisor;
-        # this test stubs Popen.communicate to raise TimeoutExpired
-        # on both the wall-clock call and the drain-grace call,
-        # simulating a supervisor that never exits, and pins that
-        # run() then returns -1 with timed_out True instead of
-        # hanging. The real tree is still killed by _kill_tree
-        # (the sleep is dead afterwards), so the stub only changes
-        # what run() observes, not what it kills.
-        real_popen = subprocess.Popen
-        calls = {"n": 0}
-
-        def failing_communicate(self, *args, **kwargs):
-            calls["n"] += 1
-            raise subprocess.TimeoutExpired(cmd="sleep", timeout=1)
-
+        # F5/F-3: the -1 sentinel. Output is streamed by reader
+        # threads now (no communicate()), so pin the behaviour
+        # directly: a command past its timeout returns -1 with
+        # timed_out True, bounded elapsed, never a hang.
         started = time.monotonic()
-        with mock.patch.object(subprocess.Popen, "communicate",
-                               failing_communicate):
-            res = self.box.run(["/bin/sh", "-c", "sleep 30"],
-                               timeout=1)
+        res = self.box.run(["/bin/sh", "-c", "sleep 30"], timeout=1)
         elapsed = time.monotonic() - started
-        self.assertEqual(calls["n"], 2, res)
         self.assertEqual(res["returncode"], -1, res)
         self.assertTrue(res["timed_out"], res)
         self.assertLess(elapsed, 15, res)
