@@ -214,9 +214,16 @@ class TestFdClosureF2(unittest.TestCase):
     def test_high_fd_closed_when_proc_hidden_fallback_bound(self):
         # The in-jail case: /proc deliberately hidden AND close_range
         # forced unavailable, so only the bounded sweep can close
-        # fd 2048. The bound is the one captured before NOFILE
-        # lowering (nr_open / original rlimit), never 1024.
+        # fd 2048. The bound is /proc/sys/fs/nr_open (the only
+        # authoritative ceiling), never RLIMIT_NOFILE or SC_OPEN_MAX.
         self._require_high_fd()
+        from vektor_cloud import _sandbox_launcher as launcher
+        bound = launcher._compute_fd_close_bound()
+        if bound is None:
+            self.skipTest(
+                "/proc/sys/fs/nr_open unreadable here: authoritative "
+                "bound unavailable, sweep BLOCKED (fail-closed path is "
+                "covered by test_lowered_rlimit_with_hidden_nr_open...)")
 
         def setup(launcher):
             launcher._try_close_range = lambda first, last: False
@@ -228,8 +235,8 @@ class TestFdClosureF2(unittest.TestCase):
                 return real_listdir(path)
 
             os.listdir = no_proc
-            launcher._FD_CLOSE_BOUND = launcher._compute_fd_close_bound()
-            assert launcher._FD_CLOSE_BOUND > self.HIGH_FD
+            launcher._FD_CLOSE_BOUND = bound
+            assert bound > self.HIGH_FD
 
         self.assertEqual(self._child_sweep(setup), 0)
 
@@ -260,6 +267,58 @@ class TestFdClosureF2(unittest.TestCase):
             source = fh.read()
         self.assertIn("if not _close_inherited_fds():", source)
         self.assertIn("os._exit(126)", source)
+
+    def test_lowered_rlimit_with_hidden_nr_open_fails_closed(self):
+        """nr_open is the ONLY authoritative bound.
+
+        Open fd 2048, then lower RLIMIT_NOFILE to 1024 — a descriptor
+        can outlive that lowering, so NOFILE/SC_OPEN_MAX must not be
+        used as bounds. With nr_open hidden and the other complete
+        mechanisms forced unavailable, closure must return False
+        (never a false success) so the launcher exits 126, no exec.
+        """
+        import builtins
+        import resource
+        self._require_high_fd()
+        _soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard <= self.HIGH_FD:
+            self.skipTest("NOFILE hard=%s cannot hold fd %d"
+                          % (hard, self.HIGH_FD))
+        from vektor_cloud import _sandbox_launcher as launcher
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:  # child: isolated patches, never affect parent
+            try:
+                os.dup2(w, self.HIGH_FD)  # BEFORE lowering NOFILE
+                resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024))
+                # Force the bound path: no close_range, no /proc/self/fd.
+                launcher._try_close_range = lambda first, last: False
+                os.listdir = lambda path=".": (_ for _ in ()).throw(
+                    OSError(2, "No such file or directory"))
+                real_open = builtins.open
+
+                def no_nr_open(path, *args, **kwargs):
+                    if os.fspath(path) == "/proc/sys/fs/nr_open":
+                        raise OSError(2, "No such file or directory")
+                    return real_open(path, *args, **kwargs)
+
+                builtins.open = no_nr_open
+                launcher._FD_CLOSE_BOUND = None
+                if launcher._compute_fd_close_bound() is not None:
+                    os._exit(3)  # rlimit/sysconf leaked into the bound
+                if resource.getrlimit(resource.RLIMIT_NOFILE) != (1024, 1024):
+                    os._exit(4)  # setup did not take effect
+                ok = launcher._close_inherited_fds()
+                if ok is not False:
+                    os._exit(1)  # false success claimed
+                os.fstat(self.HIGH_FD)  # high fd still open: no exec
+                os._exit(0)
+            except BaseException:
+                os._exit(5)
+        _pid, status = os.waitpid(pid, 0)
+        os.close(r)
+        os.close(w)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
 
     def test_launcher_end_to_end_high_fd_and_report_pipe(self):
         # Real launcher (no jail: jail is BLOCKED unprivileged here).

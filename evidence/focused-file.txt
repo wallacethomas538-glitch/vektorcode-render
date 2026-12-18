@@ -1,0 +1,29 @@
+.............s..F.                                                       [100%]
+=================================== FAILURES ===================================
+___________ TestFdClosureF2.test_sandbox_run_report_still_functional ___________
+
+self = <test_phase4_step6_remediation.TestFdClosureF2 testMethod=test_sandbox_run_report_still_functional>
+
+    def test_sandbox_run_report_still_functional(self):
+        # Existing teardown reporting through Sandbox itself, and
+        # the command sees no inherited descriptors beyond stdio
+        # (plus the listdir descriptor itself).
+        from vektor_cloud.sandbox import Sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = Sandbox(tmp)
+            result = sb._run_unchecked(
+                [sys.executable, "-c",
+                 "import os; print(sorted(int(n) for n in "
+                 "os.listdir('/proc/self/fd')))"],
+                timeout=20, jail=False)
+            self.assertEqual(result["returncode"], 0, result)
+            self.assertFalse(result["supervisor_report_missing"], result)
+            self.assertFalse(result["teardown_incomplete"], result)
+            fds = eval(result["stdout"].strip())  # own fixture output
+>           self.assertTrue(set(fds) <= {0, 1, 2, 3}, fds)
+E           AssertionError: False is not true : [0, 1, 2, 3, 979, 980]
+
+tests/test_phase4_step6_remediation.py:393: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_phase4_step6_remediation.py::TestFdClosureF2::test_sandbox_run_report_still_functional
+1 failed, 16 passed, 1 skipped in 1.00s

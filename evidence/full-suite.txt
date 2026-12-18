@@ -1,0 +1,505 @@
+........................................................................ [  8%]
+........................................................................ [ 17%]
+...............................ssssss.ssssssssssssssssssssssssssssss.... [ 25%]
+........................................................................ [ 34%]
+.................................................sssss....s.s.s......... [ 42%]
+.......................................s..F............................. [ 51%]
+.............................................FF..................s...... [ 60%]
+.................................................................FF.F..F [ 68%]
+..........F.F......F.F..................................F............... [ 77%]
+....................F................................................... [ 85%]
+........................................................................ [ 94%]
+................F......FFF......................                         [100%]
+=================================== FAILURES ===================================
+___________ TestFdClosureF2.test_sandbox_run_report_still_functional ___________
+
+self = <test_phase4_step6_remediation.TestFdClosureF2 testMethod=test_sandbox_run_report_still_functional>
+
+    def test_sandbox_run_report_still_functional(self):
+        # Existing teardown reporting through Sandbox itself, and
+        # the command sees no inherited descriptors beyond stdio
+        # (plus the listdir descriptor itself).
+        from vektor_cloud.sandbox import Sandbox
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = Sandbox(tmp)
+            result = sb._run_unchecked(
+                [sys.executable, "-c",
+                 "import os; print(sorted(int(n) for n in "
+                 "os.listdir('/proc/self/fd')))"],
+                timeout=20, jail=False)
+            self.assertEqual(result["returncode"], 0, result)
+            self.assertFalse(result["supervisor_report_missing"], result)
+            self.assertFalse(result["teardown_incomplete"], result)
+            fds = eval(result["stdout"].strip())  # own fixture output
+>           self.assertTrue(set(fds) <= {0, 1, 2, 3}, fds)
+E           AssertionError: False is not true : [0, 1, 2, 3, 979, 980]
+
+tests/test_phase4_step6_remediation.py:393: AssertionError
+_______________ test_quarantine_copy_survives_hard_link_mutation _______________
+
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_quarantine_copy_survives_0')
+avbase = PosixPath('/tmp/pytest-of-root/pytest-4/test_quarantine_copy_survives_0/base')
+
+    def test_quarantine_copy_survives_hard_link_mutation(tmp_path, avbase):
+        """T1 (ACTUAL). A hard link created AFTER verification must not
+        corrupt the quarantine: the copy is independent, so a write
+        through the surviving link after quarantine cannot change the
+        quarantined bytes.
+    
+        Control: this test FAILS on a linkat-based implementation, where
+        the quarantined name shares the original inode and the write
+        through the link mutates the "quarantined" bytes.
+        """
+        root, bad = _flagged_tree(tmp_path)
+        av = Antivirus(base_dir=avbase)
+        report = av.scan(root, engine="builtin")
+        finding = report["findings"][0]
+        link = tmp_path / "hard-link.bin"
+        held = None
+    
+        def create_link():
+            nonlocal held
+            os.link(bad, link)
+            # A second writable fd, kept open so the mutation is possible
+            # even after the original path is unlinked.
+            held = os.open(link, os.O_RDWR)
+    
+        entry = av.quarantine(str(bad), finding["reasons"],
+                              finding["sha256"], _pre_copy_hook=create_link)
+        assert entry["status"] == "quarantined"
+        assert entry["method"] == "fd-copy"
+>       assert entry["nlink_at_identity_check"] == 2
+E       assert 1 == 2
+
+tests/test_remediation2_10.py:157: AssertionError
+___________ test_quarantine_refuses_link_created_before_verification ___________
+
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_quarantine_refuses_link_c0')
+avbase = PosixPath('/tmp/pytest-of-root/pytest-4/test_quarantine_refuses_link_c0/base')
+
+    def test_quarantine_refuses_link_created_before_verification(tmp_path, avbase):
+        """T1b (ACTUAL). A hard link created BEFORE verification is still
+        refused by open_verified (nlink>1): the link-count policy at
+        verification time is unchanged by REV4."""
+        root, bad = _flagged_tree(tmp_path)
+        os.link(bad, tmp_path / "hard-link.bin")
+        av = Antivirus(base_dir=avbase)
+        # The scan skips multi-link files, so no finding exists to
+        # quarantine from — call quarantine directly with the digest.
+        digest = hashlib.sha256(bad.read_bytes()).hexdigest()
+>       with pytest.raises(ValueError, match="cannot quarantine"):
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE ValueError
+
+tests/test_remediation2_10.py:178: Failed
+_______________ test_open_verified_refuses_multilink_and_missing _______________
+
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_open_verified_refuses_mul0')
+
+    def test_open_verified_refuses_multilink_and_missing(tmp_path):
+        root = tmp_path
+        secret, alias = make_alias(root)
+>       with pytest.raises(ValueError, match="multiple hard links"):
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE ValueError
+
+tests/test_remediation2_3.py:215: Failed
+_______________ test_builtin_dir_scan_survives_swap_before_open ________________
+
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_builtin_dir_scan_survives0')
+avbase = PosixPath('/tmp/pytest-of-root/pytest-4/test_builtin_dir_scan_survives0/avbase')
+opened = ['/', 'tmp', 'pytest-of-root', 'pytest-4', 'test_builtin_dir_scan_survives0', 'tree', ...]
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7218750980>
+
+    def test_builtin_dir_scan_survives_swap_before_open(
+            tmp_path, avbase, opened, monkeypatch):
+        root = tmp_path / "tree"
+        root.mkdir()
+        secret = root / ".env"
+        secret.write_bytes(MZ_CONTENT)
+        clean = root / "notes.txt"
+        clean.write_text(CLEAN_TEXT)
+        _swap_before_open(monkeypatch, clean, secret)
+        av = Antivirus(base_dir=avbase)
+        findings = av.scan_directory(root)
+        # The swap happened (the path is now the alias) ...
+        assert os.stat(clean).st_ino == os.stat(secret).st_ino
+        # ... but the scanner refused the aliased descriptor: no finding,
+        # and the secret path was never opened.
+>       assert findings == []
+E       AssertionError: assert [{'path': '/t...able file'}]}] == []
+E         
+E         Left contains one more item: {'path': '/tmp/pytest-of-root/pytest-4/test_builtin_dir_scan_survives0/tree/notes.txt', 'sha256': '5044c6ac0e5c89f8ed8...ngine': 'builtin', 'reasons': [{'severity': 'high', 'reason': 'MZ/PE executable header inside a non-executable file'}]}
+E         Use -v to get more diff
+
+tests/test_remediation2_3.py:238: AssertionError
+___________________ test_scan_file_survives_swap_before_open ___________________
+
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_scan_file_survives_swap_b0')
+avbase = PosixPath('/tmp/pytest-of-root/pytest-4/test_scan_file_survives_swap_b0/avbase')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7218751af0>
+
+    def test_scan_file_survives_swap_before_open(
+            tmp_path, avbase, monkeypatch):
+        root = tmp_path / "tree"
+        root.mkdir()
+        secret = root / ".env"
+        secret.write_bytes(MZ_CONTENT)
+        clean = root / "notes.txt"
+        clean.write_text(CLEAN_TEXT)
+        _swap_before_open(monkeypatch, clean, secret)
+        av = Antivirus(base_dir=avbase)
+>       with pytest.raises(ValueError, match="multiple hard links"):
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE ValueError
+
+tests/test_remediation2_3.py:270: Failed
+___________ test_clamav_result_uses_staged_bytes_after_original_swap ___________
+
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_clamav_result_uses_staged0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7218750350>
+
+    def test_clamav_result_uses_staged_bytes_after_original_swap(
+            tmp_path, monkeypatch):
+        root = tmp_path / "tree"
+        root.mkdir()
+        secret = root / ".env"
+        secret.write_bytes(b"SECRET-BYTES")
+        good = root / "clean.exe"
+        good.write_bytes(b"clean exe")
+        monkeypatch.setenv("FAKE_ORIGINAL", str(good))
+        monkeypatch.setenv("FAKE_SECRET", str(secret))
+        script = make_swapping_fake_clamscan(tmp_path)
+        engine = ClamAVEngine(binary=str(script))
+        report = engine.scan(root)
+        # The original was swapped for the alias mid-scan, but the finding
+        # reports the staged (clean) bytes' digest and the original path.
+>       assert os.stat(good).st_ino == os.stat(secret).st_ino
+E       AssertionError: assert 2142383 == 2142375
+E        +  where 2142383 = os.stat_result(st_mode=33152, st_ino=2142383, st_dev=65083, st_nlink=1, st_uid=0, st_gid=0, st_size=12, st_atime=1797601881, st_mtime=1797601881, st_ctime=1797601881).st_ino
+E        +    where os.stat_result(st_mode=33152, st_ino=2142383, st_dev=65083, st_nlink=1, st_uid=0, st_gid=0, st_size=12, st_atime=1797601881, st_mtime=1797601881, st_ctime=1797601881) = <built-in function stat>(PosixPath('/tmp/pytest-of-root/pytest-4/test_clamav_result_uses_staged0/tree/clean.exe'))
+E        +      where <built-in function stat> = os.stat
+E        +  and   2142375 = os.stat_result(st_mode=33152, st_ino=2142375, st_dev=65083, st_nlink=1, st_uid=0, st_gid=0, st_size=12, st_atime=1797601881, st_mtime=1797601881, st_ctime=1797601881).st_ino
+E        +    where os.stat_result(st_mode=33152, st_ino=2142375, st_dev=65083, st_nlink=1, st_uid=0, st_gid=0, st_size=12, st_atime=1797601881, st_mtime=1797601881, st_ctime=1797601881) = <built-in function stat>(PosixPath('/tmp/pytest-of-root/pytest-4/test_clamav_result_uses_staged0/tree/.env'))
+E        +      where <built-in function stat> = os.stat
+
+tests/test_remediation2_3.py:327: AssertionError
+____________________ test_open_verified_refuses_device_file ____________________
+
+    def test_open_verified_refuses_device_file():
+        with pytest.raises(ValueError, match="regular file"):
+>           open_verified("/dev/null")
+
+tests/test_remediation2_4.py:236: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+path = '/dev/null'
+
+    def open_verified(path):
+        """Open a file and verify the OPENED object (round 2.3, Big Chat P1;
+        hardened round 2.4, Big Chat P1).
+    
+        A stat-then-open sequence has a race: the path can be swapped for a
+        hard-link alias between the check and the open, and the scanner
+        would then read secret contents. This closes it by opening once
+        and fstat()ing the descriptor: the check and the read operate on
+        the same inode, so a path swap after the open cannot substitute
+        another file's contents.
+    
+        Round 2.4 hardening, per Big Chat's round 2.3 review:
+    
+        - Parent-directory symlink substitution: the path is walked
+          component by component from the filesystem root with
+          openat-style traversal (os.open with dir_fd) and O_NOFOLLOW on
+          EVERY component. A symlink in any parent directory fails the
+          open (ELOOP, or ENOTDIR for a symlinked directory) instead of
+          being followed, so the open cannot be redirected outside the
+          boundary the caller checked — the boundary check and the open
+          can no longer disagree about where the path leads. `..`
+          components are removed by lexical normalization before the
+          walk, never traversed.
+        - Non-regular files: the final component is opened with
+          O_NONBLOCK, so a FIFO cannot block the open waiting for a
+          writer; the descriptor type is verified with fstat() before any
+          content is read, and non-regular files are refused.
+    
+        Returns (fd, stat_result, parent_dir_fd). The caller MUST read
+        from the fd — never re-open by path — and close it, and must
+        also close parent_dir_fd (the descriptor of the directory that
+        holds the final component, kept open from the component walk;
+        round 2.10). Raises ValueError for a multi-link file or a
+        non-regular file. A symlink in any component fails the open
+        with OSError (ELOOP from O_NOFOLLOW, or ENOTDIR for a symlinked
+        directory); OSError is also raised when the open or the fstat fails
+        (link count unknown: fail closed).
+        """
+        # Lexical normalization only — no symlink resolution, so a `..`
+        # can never climb out of the walked path.
+        apath = os.path.abspath(os.fspath(path))
+        parts = [p for p in apath.split(os.sep) if p]
+        if not parts:
+            raise ValueError(f"scan target must be a file: {path}")
+        cur = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        parent_fd = None
+        try:
+            for i, comp in enumerate(parts):
+                last = i == len(parts) - 1
+                flags = os.O_RDONLY | os.O_NOFOLLOW
+                if last:
+                    # O_NONBLOCK: a FIFO must not block the open.
+                    flags |= os.O_NONBLOCK
+                else:
+                    flags |= os.O_DIRECTORY
+>               nxt = os.open(comp, flags, dir_fd=cur)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E               PermissionError: [Errno 13] Permission denied: 'dev'
+
+vektor_cloud/vektorbot_antivirus.py:192: PermissionError
+__________________ test_open_verified_refuses_hardlink_alias ___________________
+
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_open_verified_refuses_har0')
+
+    def test_open_verified_refuses_hardlink_alias(tmp_path):
+        root = tmp_path
+        secret, alias = make_alias(root)
+>       with pytest.raises(ValueError, match="multiple hard links"):
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE ValueError
+
+tests/test_remediation2_4.py:251: Failed
+______________ test_staging_memfd_fd_not_leaked_on_fstat_failure _______________
+
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_staging_memfd_fd_not_leak0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x72187ed670>
+
+    def test_staging_memfd_fd_not_leaked_on_fstat_failure(
+            tmp_path, monkeypatch):
+        root = tmp_path / "tree"
+        root.mkdir()
+        good = root / "clean.exe"
+        good.write_bytes(b"clean exe")
+        script = _make_recording_fake(tmp_path)
+        _failing_fstat_wrapper(monkeypatch, "/memfd:")
+        before = _open_fd_count()
+        engine = ClamAVEngine(binary=str(script))
+        report = engine.scan(root)
+        after = _open_fd_count()
+        # The failed memfd was closed, not leaked. Round 2.6 (Big Chat
+        # follow-up P2): an fstat failure during memfd staging is an
+        # unexpected initialization failure, so it fails closed with NO
+        # fallback — the scan is reported staged/incomplete, not silently
+        # completed through the file copy. (Contract change from round
+        # 2.5, where this case fell back; the fd-leak assertion is
+        # unchanged.)
+        assert after <= before, f"fd leak: {before} -> {after}"
+>       assert report["staged"] is True
+E       assert False is True
+
+tests/test_remediation2_5.py:296: AssertionError
+________________ test_open_verified_docstring_matches_behavior _________________
+
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_open_verified_docstring_m0')
+
+    def test_open_verified_docstring_matches_behavior(tmp_path):
+        doc = open_verified.__doc__
+        assert "OSError" in doc
+        assert "ValueError" in doc
+        # Symlinks raise OSError, not ValueError.
+        target = tmp_path / "real.txt"
+        target.write_text("real\n")
+        link = tmp_path / "link.txt"
+        os.symlink(target, link)
+        with pytest.raises(OSError):
+            open_verified(link)
+        # Multi-link and non-regular targets raise ValueError.
+        secret = tmp_path / ".env"
+        secret.write_bytes(b"SECRET")
+        alias = tmp_path / "notes.txt"
+        os.link(secret, alias)
+>       with pytest.raises(ValueError):
+             ^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE ValueError
+
+tests/test_remediation2_5.py:348: Failed
+___________________ test_quarantine_refuses_multi_link_file ____________________
+
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_quarantine_refuses_multi_0')
+avbase = PosixPath('/tmp/pytest-of-root/pytest-4/test_quarantine_refuses_multi_0/avbase')
+
+    def test_quarantine_refuses_multi_link_file(tmp_path, avbase):
+        """A hard-linked target could alias another file, so the
+        verified open refuses it and quarantine refuses with it."""
+        root, bad = _flagged_tree(tmp_path)
+        av = Antivirus(base_dir=avbase)
+        alias = tmp_path / "alias.exe"
+        os.link(bad, alias)
+>       with pytest.raises(ValueError, match="cannot quarantine"):
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE ValueError
+
+tests/test_remediation2_9.py:133: Failed
+_ SupervisorInspectionTest.test_children_of_raises_on_malformed_stat_for_non_child _
+
+self = <test_sandbox_limits.SupervisorInspectionTest testMethod=test_children_of_raises_on_malformed_stat_for_non_child>
+
+    def test_children_of_raises_on_malformed_stat_for_non_child(self):
+        # The raise is not conditional on the unreadable process
+        # being the supervisor's child: any entry in the
+        # enumeration that cannot be parsed makes the enumeration
+        # incomplete. Here pid 1's stat is garbage (pid 1 is not
+        # a child of this process) and _children_of still raises.
+        real_open = open
+    
+        def guarded_open(path, *args, **kwargs):
+            if os.fspath(path) == "/proc/1/stat":
+                return io.BytesIO(b"not a stat file at all")
+            return real_open(path, *args, **kwargs)
+    
+        with mock.patch("builtins.open", side_effect=guarded_open):
+>           with self.assertRaises(_IncompleteChildScan) as cm:
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           AssertionError: _IncompleteChildScan not raised
+
+tests/test_sandbox_limits.py:864: AssertionError
+____________________ test_voice_adapters_are_local_classes _____________________
+
+    def test_voice_adapters_are_local_classes():
+        """The wired STT/TTS/LLM are the local adapters, not a cloud
+        provider plugin: their modules live in voice_agent, and neither
+        references a paid inference endpoint."""
+        import inspect
+>       from voice_agent import sherpa_stt, sherpa_tts, vektor_llm
+
+tests/test_voice_continuous.py:328: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    """Local streaming STT for the voice agent, backed by sherpa-onnx.
+    
+    Uses the streaming Zipformer transducer (Apache-2.0) running entirely
+    on local CPU — no audio leaves the machine, no API key, no per-minute
+    charge. Implements LiveKit Agents' ``stt.STT`` interface:
+    
+    - ``stream()`` — a ``RecognizeStream`` that feeds 16 kHz audio frames
+      into the sherpa online recognizer and emits interim + final
+      transcripts. The session flushes the stream on turn commit
+      (``manual_flush=True``), which finalizes the transcript.
+    - ``recognize()`` — one-shot transcription of a buffered utterance.
+    
+    sherpa-onnx is imported lazily so this module (and the whole
+    ``voice_agent`` package) imports cleanly on a machine without the
+    models installed; construction fails loudly with the missing paths
+    instead of at import time.
+    
+    Model files (see voice_agent/models.py):
+      sherpa-onnx-streaming-zipformer-en-2023-06-26 (Apache-2.0)
+      encoder/decoder/joiner *-chunk-16-left-128.int8.onnx, tokens.txt,
+      bpe.model
+    """
+    from __future__ import annotations
+    
+    import asyncio
+    import os
+    import uuid
+    
+>   import numpy as np
+E   ModuleNotFoundError: No module named 'numpy'
+
+voice_agent/sherpa_stt.py:29: ModuleNotFoundError
+_____________________ test_web_tools_in_non_stream_payload _____________________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x72187615e0>
+web_env = PosixPath('/tmp/pytest-of-root/pytest-4/test_web_tools_in_non_stream_p0')
+
+    def test_web_tools_in_non_stream_payload(monkeypatch, web_env):
+        calls = []
+    
+        def fake_urlopen(req, timeout=120):
+            calls.append(req)
+            return FakeResponse(llm_reply("hello back"))
+    
+        monkeypatch.setattr(app, "urlopen", fake_urlopen)
+        h = make_handler("POST", "/api/chat", _chat_body())
+        h.do_POST()
+        assert h._status == 200
+        assert response_json(h)["message"] == "hello back"
+        assert len(calls) == 1
+        payload = json.loads(calls[0].data)
+>       assert payload["tools"] == app.WEB_TOOL_SCHEMAS
+E       assert [{'type': 'fu...es': False}}}] == [{'type': 'fu...': ['url']}}}]
+E         
+E         Left contains 3 more items, first extra item: {'type': 'function', 'function': {'name': 'mcp_deepwiki_ask_wiki_question', 'description': "Ask any question about a G...ository.', 'type': 'string'}}, 'required': ['repoName', 'question'], 'type': 'object', 'additionalProperties': False}}}
+E         Use -v to get more diff
+
+tests/test_web_access.py:179: AssertionError
+_______________________ test_web_tools_in_stream_payload _______________________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x72187bf710>
+web_env = PosixPath('/tmp/pytest-of-root/pytest-4/test_web_tools_in_stream_paylo0')
+
+    def test_web_tools_in_stream_payload(monkeypatch, web_env):
+        calls = []
+    
+        def fake_urlopen(req, timeout=120):
+            calls.append(req)
+            return FakeResponse(llm_reply("hello back"))
+    
+        monkeypatch.setattr(app, "urlopen", fake_urlopen)
+        h = make_handler("POST", "/api/chat", _chat_body(stream=True))
+        h.do_POST()
+        assert h._status == 200
+        assert b'"type": "done"' in h.wfile.getvalue()
+        assert len(calls) == 1
+        payload = json.loads(calls[0].data)
+        assert payload["stream"] is True
+>       assert payload["tools"] == app.WEB_TOOL_SCHEMAS
+E       assert [{'type': 'fu...es': False}}}] == [{'type': 'fu...': ['url']}}}]
+E         
+E         Left contains 3 more items, first extra item: {'type': 'function', 'function': {'name': 'mcp_deepwiki_ask_wiki_question', 'description': "Ask any question about a G...ository.', 'type': 'string'}}, 'required': ['repoName', 'question'], 'type': 'object', 'additionalProperties': False}}}
+E         Use -v to get more diff
+
+tests/test_web_access.py:199: AssertionError
+_______________________ test_no_tools_when_web_disabled ________________________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x72187bdf40>
+db_env = PosixPath('/tmp/pytest-of-root/pytest-4/test_no_tools_when_web_disable0')
+
+    def test_no_tools_when_web_disabled(monkeypatch, db_env):
+        monkeypatch.setenv("GROQ_KEYS", "k-groq")
+        set_pool(monkeypatch, "groq", ["k-groq"])
+        app.store().set_setting("tools", [])
+        calls = []
+    
+        def fake_urlopen(req, timeout=120):
+            calls.append(req)
+            return FakeResponse(llm_reply("hello back"))
+    
+        monkeypatch.setattr(app, "urlopen", fake_urlopen)
+        h = make_handler("POST", "/api/chat", _chat_body())
+        h.do_POST()
+        assert h._status == 200
+>       assert json.loads(calls[0].data)["tools"] == []
+E       assert [{'type': 'fu...es': False}}}] == []
+E         
+E         Left contains 3 more items, first extra item: {'type': 'function', 'function': {'name': 'mcp_deepwiki_ask_wiki_question', 'description': "Ask any question about a G...ository.', 'type': 'string'}}, 'required': ['repoName', 'question'], 'type': 'object', 'additionalProperties': False}}}
+E         Use -v to get more diff
+
+tests/test_web_access.py:216: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_phase4_step6_remediation.py::TestFdClosureF2::test_sandbox_run_report_still_functional
+FAILED tests/test_remediation2_10.py::test_quarantine_copy_survives_hard_link_mutation
+FAILED tests/test_remediation2_10.py::test_quarantine_refuses_link_created_before_verification
+FAILED tests/test_remediation2_3.py::test_open_verified_refuses_multilink_and_missing
+FAILED tests/test_remediation2_3.py::test_builtin_dir_scan_survives_swap_before_open
+FAILED tests/test_remediation2_3.py::test_scan_file_survives_swap_before_open
+FAILED tests/test_remediation2_3.py::test_clamav_result_uses_staged_bytes_after_original_swap
+FAILED tests/test_remediation2_4.py::test_open_verified_refuses_device_file
+FAILED tests/test_remediation2_4.py::test_open_verified_refuses_hardlink_alias
+FAILED tests/test_remediation2_5.py::test_staging_memfd_fd_not_leaked_on_fstat_failure
+FAILED tests/test_remediation2_5.py::test_open_verified_docstring_matches_behavior
+FAILED tests/test_remediation2_9.py::test_quarantine_refuses_multi_link_file
+FAILED tests/test_sandbox_limits.py::SupervisorInspectionTest::test_children_of_raises_on_malformed_stat_for_non_child
+FAILED tests/test_voice_continuous.py::test_voice_adapters_are_local_classes
+FAILED tests/test_web_access.py::test_web_tools_in_non_stream_payload - asser...
+FAILED tests/test_web_access.py::test_web_tools_in_stream_payload - assert [{...
+FAILED tests/test_web_access.py::test_no_tools_when_web_disabled - assert [{'...
+17 failed, 777 passed, 46 skipped in 214.74s (0:03:34)

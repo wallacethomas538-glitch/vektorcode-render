@@ -40,3 +40,25 @@ Wallace final authority; Big Chat review + Mewsa independent test owed.
   rlimits + process cap are the bounds).
 - F-10/F-11 (shared principal, audit forgery), F-17/F-18 (ClamAV
   hermeticity, CI sudo coverage): outside this fix scope, still owed.
+
+## Big Chat conditional rejection — authoritative fd bound (Dec 18, 2026)
+
+Branch: `fix/phase4-step6-f2-fd-closure`, candidate
+`1624c79dfc4a970a6afb2f25c4e2fe9ebd451d81`. HOLD unchanged: no merge,
+deploy, release, or sale. Main untouched; prior evidence preserved.
+
+- `_compute_fd_close_bound()` now uses ONLY `/proc/sys/fs/nr_open`.
+  Unreadable/missing/unparseable nr_open returns `None`, which makes
+  fd closure return `False` and the command child exit 126 without
+  exec. `RLIMIT_NOFILE` and `SC_OPEN_MAX` were removed as bounds: a
+  process can open a high-numbered descriptor and then lower its limit,
+  so those values can underestimate what must be closed.
+- Regression: fd 2048 opened before lowering NOFILE to 1024, nr_open
+  hidden, other complete mechanisms forced unavailable — closure must
+  report `False`, never success.
+- Labels: VERIFIED locally for the bound/fail-closed unit paths;
+  SUPPORTED by code inspection for launcher wiring; the CI-reported
+  full suite (795 passed, 44 skipped) and privileged real-jail result
+  (2 passed, 0 skipped) were reported by Big Chat, NOT performed by
+  this agent; privileged runtime verification is therefore NOT claimed
+  here. Mewsa independent test and Big Chat re-review are still owed.

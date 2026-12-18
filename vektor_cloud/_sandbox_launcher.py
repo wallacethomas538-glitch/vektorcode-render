@@ -740,47 +740,30 @@ def _install_seccomp():
                       ctypes.byref(prog), 0, 0) == 0
 
 
-# Upper bound for the fallback fd sweep, captured by main() BEFORE
-# RLIMIT_NOFILE is lowered and BEFORE the jail hides /proc (inside
-# the jail neither the original limit nor /proc/sys/fs/nr_open is
-# reachable, and a bound read after lowering NOFILE to 256 would
-# miss an inherited descriptor numbered above it). None until
-# captured; _fd_close_bound() then computes it on the spot.
+# Upper bound for the fallback fd sweep, captured by main() BEFORE the
+# jail hides /proc. /proc/sys/fs/nr_open is the ONLY authoritative
+# source: RLIMIT_NOFILE and SC_OPEN_MAX are not bounds, because a
+# process can open a high-numbered descriptor and then lower its limit,
+# leaving a live fd above the limit. None means no authoritative bound
+# could be established and closure must fail closed (exit 126, no exec).
 _FD_CLOSE_BOUND = None
 
 
 def _compute_fd_close_bound():
-    """A bound B such that every open fd is < B, or None.
+    """The kernel's fd ceiling from /proc/sys/fs/nr_open, or None.
 
-    /proc/sys/fs/nr_open is authoritative: the kernel never assigns
-    a descriptor >= nr_open, however the rlimits were moved since
-    the descriptor was opened. RLIMIT_NOFILE (hard, then soft) and
-    SC_OPEN_MAX are weaker candidates — valid only if captured
-    before any lowering — so the maximum finite candidate wins.
-    None means no finite bound could be established."""
-    candidates = []
+    Authoritative by definition: the kernel never assigns a descriptor
+    >= nr_open, regardless of later RLIMIT_NOFILE/SC_OPEN_MAX changes.
+    Those two values are deliberately NOT used — a descriptor opened
+    under a higher limit can survive a subsequent lowering, so they
+    would underestimate what must be closed. An unreadable, missing or
+    unparseable nr_open returns None so the caller refuses to exec."""
     try:
         with open("/proc/sys/fs/nr_open") as fh:
             nr_open = int(fh.read().strip())
-        if nr_open > 3:
-            candidates.append(nr_open)
     except (OSError, ValueError):
-        pass
-    if resource is not None and hasattr(resource, "RLIMIT_NOFILE"):
-        try:
-            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-            for value in (hard, soft):
-                if value != resource.RLIM_INFINITY and value > 3:
-                    candidates.append(int(value))
-        except (OSError, ValueError):
-            pass
-    try:
-        open_max = os.sysconf("SC_OPEN_MAX")
-        if isinstance(open_max, int) and open_max > 3:
-            candidates.append(open_max)
-    except (OSError, ValueError, AttributeError):
-        pass
-    return max(candidates) if candidates else None
+        return None
+    return nr_open if nr_open > 3 else None
 
 
 def _fd_close_bound():
@@ -844,8 +827,11 @@ def _close_inherited_fds(keep=(0, 1, 2)):
     2. /proc/self/fd enumeration, when /proc is reachable (outside
        the jail) — closes exactly the descriptors that exist.
     3. Bounded sweep os.closerange up to _fd_close_bound() — the
-       bound captured before NOFILE was lowered / /proc hidden, so
-       it covers descriptors opened under a higher earlier limit.
+       kernel's /proc/sys/fs/nr_open, captured before /proc is hidden.
+       It is the only authoritative ceiling: RLIMIT_NOFILE and
+       SC_OPEN_MAX may have been lowered after a high fd was opened.
+       If nr_open is unavailable the bound is None, closure is not
+       guaranteed and the caller refuses to exec (fail closed).
     Returns True only when one complete mechanism succeeded. False
     means closure cannot be guaranteed and the caller must refuse
     to exec (fail closed)."""
@@ -892,9 +878,9 @@ def main(argv):
             sys.stderr.write(_JAIL_MARKER + "resource limits unavailable\n")
             return JAIL_FAILED_EXIT
         os.execvp(cmd[0], cmd)
-    # Capture the fallback fd-sweep bound NOW, before RLIMIT_NOFILE
-    # is lowered below and before the jail hides /proc (F-2): a
-    # bound read later could sit below an inherited descriptor.
+    # Capture the authoritative nr_open bound NOW, before the jail
+    # hides /proc (F-2). RLIMIT_NOFILE/SC_OPEN_MAX are not used: a
+    # high descriptor can outlive a later lowering of either limit.
     global _FD_CLOSE_BOUND
     _FD_CLOSE_BOUND = _compute_fd_close_bound()
     resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
