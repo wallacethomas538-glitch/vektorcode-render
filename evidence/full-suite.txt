@@ -3,7 +3,7 @@
 ...............................ssssss.ssssssssssssssssssssssssssssss.... [ 25%]
 ........................................................................ [ 34%]
 .................................................sssss....s.s.s......... [ 42%]
-.......................................s..F............................. [ 51%]
+..........................................F............................. [ 51%]
 .............................................FF..................s...... [ 60%]
 .................................................................FF.F..F [ 68%]
 ..........F.F......F.F..................................F............... [ 77%]
@@ -34,11 +34,11 @@ self = <test_phase4_step6_remediation.TestFdClosureF2 testMethod=test_sandbox_ru
 >           self.assertTrue(set(fds) <= {0, 1, 2, 3}, fds)
 E           AssertionError: False is not true : [0, 1, 2, 3, 979, 980]
 
-tests/test_phase4_step6_remediation.py:393: AssertionError
+tests/test_phase4_step6_remediation.py:404: AssertionError
 _______________ test_quarantine_copy_survives_hard_link_mutation _______________
 
-tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_quarantine_copy_survives_0')
-avbase = PosixPath('/tmp/pytest-of-root/pytest-4/test_quarantine_copy_survives_0/base')
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-6/test_quarantine_copy_survives_0')
+avbase = PosixPath('/tmp/pytest-of-root/pytest-6/test_quarantine_copy_survives_0/base')
 
     def test_quarantine_copy_survives_hard_link_mutation(tmp_path, avbase):
         """T1 (ACTUAL). A hard link created AFTER verification must not
@@ -74,8 +74,8 @@ E       assert 1 == 2
 tests/test_remediation2_10.py:157: AssertionError
 ___________ test_quarantine_refuses_link_created_before_verification ___________
 
-tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_quarantine_refuses_link_c0')
-avbase = PosixPath('/tmp/pytest-of-root/pytest-4/test_quarantine_refuses_link_c0/base')
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-6/test_quarantine_refuses_link_c0')
+avbase = PosixPath('/tmp/pytest-of-root/pytest-6/test_quarantine_refuses_link_c0/base')
 
     def test_quarantine_refuses_link_created_before_verification(tmp_path, avbase):
         """T1b (ACTUAL). A hard link created BEFORE verification is still
@@ -94,7 +94,7 @@ E       Failed: DID NOT RAISE ValueError
 tests/test_remediation2_10.py:178: Failed
 _______________ test_open_verified_refuses_multilink_and_missing _______________
 
-tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_open_verified_refuses_mul0')
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-6/test_open_verified_refuses_mul0')
 
     def test_open_verified_refuses_multilink_and_missing(tmp_path):
         root = tmp_path
@@ -106,10 +106,10 @@ E       Failed: DID NOT RAISE ValueError
 tests/test_remediation2_3.py:215: Failed
 _______________ test_builtin_dir_scan_survives_swap_before_open ________________
 
-tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_builtin_dir_scan_survives0')
-avbase = PosixPath('/tmp/pytest-of-root/pytest-4/test_builtin_dir_scan_survives0/avbase')
-opened = ['/', 'tmp', 'pytest-of-root', 'pytest-4', 'test_builtin_dir_scan_survives0', 'tree', ...]
-monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7218750980>
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-6/test_builtin_dir_scan_survives0')
+avbase = PosixPath('/tmp/pytest-of-root/pytest-6/test_builtin_dir_scan_survives0/avbase')
+opened = ['/', 'tmp', 'pytest-of-root', 'pytest-6', 'test_builtin_dir_scan_survives0', 'tree', ...]
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7164615910>
 
     def test_builtin_dir_scan_survives_swap_before_open(
             tmp_path, avbase, opened, monkeypatch):
@@ -129,15 +129,15 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7218750980>
 >       assert findings == []
 E       AssertionError: assert [{'path': '/t...able file'}]}] == []
 E         
-E         Left contains one more item: {'path': '/tmp/pytest-of-root/pytest-4/test_builtin_dir_scan_survives0/tree/notes.txt', 'sha256': '5044c6ac0e5c89f8ed8...ngine': 'builtin', 'reasons': [{'severity': 'high', 'reason': 'MZ/PE executable header inside a non-executable file'}]}
+E         Left contains one more item: {'path': '/tmp/pytest-of-root/pytest-6/test_builtin_dir_scan_survives0/tree/notes.txt', 'sha256': '5044c6ac0e5c89f8ed8...ngine': 'builtin', 'reasons': [{'severity': 'high', 'reason': 'MZ/PE executable header inside a non-executable file'}]}
 E         Use -v to get more diff
 
 tests/test_remediation2_3.py:238: AssertionError
 ___________________ test_scan_file_survives_swap_before_open ___________________
 
-tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_scan_file_survives_swap_b0')
-avbase = PosixPath('/tmp/pytest-of-root/pytest-4/test_scan_file_survives_swap_b0/avbase')
-monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7218751af0>
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-6/test_scan_file_survives_swap_b0')
+avbase = PosixPath('/tmp/pytest-of-root/pytest-6/test_scan_file_survives_swap_b0/avbase')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7164615bb0>
 
     def test_scan_file_survives_swap_before_open(
             tmp_path, avbase, monkeypatch):
@@ -156,8 +156,8 @@ E       Failed: DID NOT RAISE ValueError
 tests/test_remediation2_3.py:270: Failed
 ___________ test_clamav_result_uses_staged_bytes_after_original_swap ___________
 
-tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_clamav_result_uses_staged0')
-monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7218750350>
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-6/test_clamav_result_uses_staged0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7164604200>
 
     def test_clamav_result_uses_staged_bytes_after_original_swap(
             tmp_path, monkeypatch):
@@ -175,12 +175,12 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7218750350>
         # The original was swapped for the alias mid-scan, but the finding
         # reports the staged (clean) bytes' digest and the original path.
 >       assert os.stat(good).st_ino == os.stat(secret).st_ino
-E       AssertionError: assert 2142383 == 2142375
-E        +  where 2142383 = os.stat_result(st_mode=33152, st_ino=2142383, st_dev=65083, st_nlink=1, st_uid=0, st_gid=0, st_size=12, st_atime=1797601881, st_mtime=1797601881, st_ctime=1797601881).st_ino
-E        +    where os.stat_result(st_mode=33152, st_ino=2142383, st_dev=65083, st_nlink=1, st_uid=0, st_gid=0, st_size=12, st_atime=1797601881, st_mtime=1797601881, st_ctime=1797601881) = <built-in function stat>(PosixPath('/tmp/pytest-of-root/pytest-4/test_clamav_result_uses_staged0/tree/clean.exe'))
+E       AssertionError: assert 2113005 == 2110475
+E        +  where 2113005 = os.stat_result(st_mode=33152, st_ino=2113005, st_dev=65083, st_nlink=1, st_uid=0, st_gid=0, st_size=12, st_atime=1797605775, st_mtime=1797605775, st_ctime=1797605775).st_ino
+E        +    where os.stat_result(st_mode=33152, st_ino=2113005, st_dev=65083, st_nlink=1, st_uid=0, st_gid=0, st_size=12, st_atime=1797605775, st_mtime=1797605775, st_ctime=1797605775) = <built-in function stat>(PosixPath('/tmp/pytest-of-root/pytest-6/test_clamav_result_uses_staged0/tree/clean.exe'))
 E        +      where <built-in function stat> = os.stat
-E        +  and   2142375 = os.stat_result(st_mode=33152, st_ino=2142375, st_dev=65083, st_nlink=1, st_uid=0, st_gid=0, st_size=12, st_atime=1797601881, st_mtime=1797601881, st_ctime=1797601881).st_ino
-E        +    where os.stat_result(st_mode=33152, st_ino=2142375, st_dev=65083, st_nlink=1, st_uid=0, st_gid=0, st_size=12, st_atime=1797601881, st_mtime=1797601881, st_ctime=1797601881) = <built-in function stat>(PosixPath('/tmp/pytest-of-root/pytest-4/test_clamav_result_uses_staged0/tree/.env'))
+E        +  and   2110475 = os.stat_result(st_mode=33152, st_ino=2110475, st_dev=65083, st_nlink=1, st_uid=0, st_gid=0, st_size=12, st_atime=1797605775, st_mtime=1797605775, st_ctime=1797605775).st_ino
+E        +    where os.stat_result(st_mode=33152, st_ino=2110475, st_dev=65083, st_nlink=1, st_uid=0, st_gid=0, st_size=12, st_atime=1797605775, st_mtime=1797605775, st_ctime=1797605775) = <built-in function stat>(PosixPath('/tmp/pytest-of-root/pytest-6/test_clamav_result_uses_staged0/tree/.env'))
 E        +      where <built-in function stat> = os.stat
 
 tests/test_remediation2_3.py:327: AssertionError
@@ -257,7 +257,7 @@ E               PermissionError: [Errno 13] Permission denied: 'dev'
 vektor_cloud/vektorbot_antivirus.py:192: PermissionError
 __________________ test_open_verified_refuses_hardlink_alias ___________________
 
-tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_open_verified_refuses_har0')
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-6/test_open_verified_refuses_har0')
 
     def test_open_verified_refuses_hardlink_alias(tmp_path):
         root = tmp_path
@@ -269,8 +269,8 @@ E       Failed: DID NOT RAISE ValueError
 tests/test_remediation2_4.py:251: Failed
 ______________ test_staging_memfd_fd_not_leaked_on_fstat_failure _______________
 
-tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_staging_memfd_fd_not_leak0')
-monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x72187ed670>
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-6/test_staging_memfd_fd_not_leak0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7165302ba0>
 
     def test_staging_memfd_fd_not_leaked_on_fstat_failure(
             tmp_path, monkeypatch):
@@ -298,7 +298,7 @@ E       assert False is True
 tests/test_remediation2_5.py:296: AssertionError
 ________________ test_open_verified_docstring_matches_behavior _________________
 
-tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_open_verified_docstring_m0')
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-6/test_open_verified_docstring_m0')
 
     def test_open_verified_docstring_matches_behavior(tmp_path):
         doc = open_verified.__doc__
@@ -323,8 +323,8 @@ E       Failed: DID NOT RAISE ValueError
 tests/test_remediation2_5.py:348: Failed
 ___________________ test_quarantine_refuses_multi_link_file ____________________
 
-tmp_path = PosixPath('/tmp/pytest-of-root/pytest-4/test_quarantine_refuses_multi_0')
-avbase = PosixPath('/tmp/pytest-of-root/pytest-4/test_quarantine_refuses_multi_0/avbase')
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-6/test_quarantine_refuses_multi_0')
+avbase = PosixPath('/tmp/pytest-of-root/pytest-6/test_quarantine_refuses_multi_0/avbase')
 
     def test_quarantine_refuses_multi_link_file(tmp_path, avbase):
         """A hard-linked target could alias another file, so the
@@ -407,8 +407,8 @@ E   ModuleNotFoundError: No module named 'numpy'
 voice_agent/sherpa_stt.py:29: ModuleNotFoundError
 _____________________ test_web_tools_in_non_stream_payload _____________________
 
-monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x72187615e0>
-web_env = PosixPath('/tmp/pytest-of-root/pytest-4/test_web_tools_in_non_stream_p0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7164608170>
+web_env = PosixPath('/tmp/pytest-of-root/pytest-6/test_web_tools_in_non_stream_p0')
 
     def test_web_tools_in_non_stream_payload(monkeypatch, web_env):
         calls = []
@@ -433,8 +433,8 @@ E         Use -v to get more diff
 tests/test_web_access.py:179: AssertionError
 _______________________ test_web_tools_in_stream_payload _______________________
 
-monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x72187bf710>
-web_env = PosixPath('/tmp/pytest-of-root/pytest-4/test_web_tools_in_stream_paylo0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x716472ab70>
+web_env = PosixPath('/tmp/pytest-of-root/pytest-6/test_web_tools_in_stream_paylo0')
 
     def test_web_tools_in_stream_payload(monkeypatch, web_env):
         calls = []
@@ -460,8 +460,8 @@ E         Use -v to get more diff
 tests/test_web_access.py:199: AssertionError
 _______________________ test_no_tools_when_web_disabled ________________________
 
-monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x72187bdf40>
-db_env = PosixPath('/tmp/pytest-of-root/pytest-4/test_no_tools_when_web_disable0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x716472b710>
+db_env = PosixPath('/tmp/pytest-of-root/pytest-6/test_no_tools_when_web_disable0')
 
     def test_no_tools_when_web_disabled(monkeypatch, db_env):
         monkeypatch.setenv("GROQ_KEYS", "k-groq")
@@ -502,4 +502,4 @@ FAILED tests/test_voice_continuous.py::test_voice_adapters_are_local_classes
 FAILED tests/test_web_access.py::test_web_tools_in_non_stream_payload - asser...
 FAILED tests/test_web_access.py::test_web_tools_in_stream_payload - assert [{...
 FAILED tests/test_web_access.py::test_no_tools_when_web_disabled - assert [{'...
-17 failed, 777 passed, 46 skipped in 214.74s (0:03:34)
+17 failed, 778 passed, 45 skipped in 224.94s (0:03:44)

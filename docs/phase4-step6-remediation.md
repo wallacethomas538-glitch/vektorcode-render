@@ -62,3 +62,28 @@ deploy, release, or sale. Main untouched; prior evidence preserved.
   (2 passed, 0 skipped) were reported by Big Chat, NOT performed by
   this agent; privileged runtime verification is therefore NOT claimed
   here. Mewsa independent test and Big Chat re-review are still owed.
+
+## Big Chat conditional rejection — no bounded sweep (Dec 18, 2026)
+
+Candidate `9af711954d1d0fdd3a3f13f949259e0b734faa20` was rejected:
+`nr_open` is a CURRENT allocation ceiling, not proof of the highest
+descriptor already open. Lowering it does not close a previously opened
+fd, so a sweep to the smaller bound can leave fd 2048 open and still
+report success. The nr_open-only bound above is therefore withdrawn.
+
+- Removed entirely: `_compute_fd_close_bound()`, `_fd_close_bound()`,
+  `_FD_CLOSE_BOUND`, the `os.closerange` bounded sweep, and the bound
+  capture in `main()`. No numeric bound is computed or trusted.
+- `_close_inherited_fds()` now returns success ONLY from a complete
+  mechanism: `close_range(3, UINT_MAX, 0)` (segmented around keep), or
+  `/proc/self/fd` enumeration. If both are unavailable it returns
+  `False` and the command child exits 126 without exec.
+- Regression: fd 2048 opened first, nr_open simulated lowered to 1024,
+  `/proc/self/fd` hidden, close_range disabled — the launcher exits 126
+  and never reaches exec (canary exit 99), proving the descriptor
+  cannot survive into the command and no false success is claimed.
+  Source assertions prove the bounded sweep is gone.
+- Mewsa's latest independent results are reconciled in
+  `evidence/NO-BOUNDED-SWEEP-REVIEW.md`: focused 18 passed; full 770
+  passed, 21 failed, 44 skipped, all 21 pre-existing on the parent —
+  labeled Mewsa-reported, NOT performed by this agent.

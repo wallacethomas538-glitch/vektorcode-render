@@ -1,4 +1,4 @@
-.............s..F.                                                       [100%]
+................F.                                                       [100%]
 =================================== FAILURES ===================================
 ___________ TestFdClosureF2.test_sandbox_run_report_still_functional ___________
 
@@ -23,7 +23,7 @@ self = <test_phase4_step6_remediation.TestFdClosureF2 testMethod=test_sandbox_ru
 >           self.assertTrue(set(fds) <= {0, 1, 2, 3}, fds)
 E           AssertionError: False is not true : [0, 1, 2, 3, 979, 980]
 
-tests/test_phase4_step6_remediation.py:393: AssertionError
+tests/test_phase4_step6_remediation.py:404: AssertionError
 =========================== short test summary info ============================
 FAILED tests/test_phase4_step6_remediation.py::TestFdClosureF2::test_sandbox_run_report_still_functional
-1 failed, 16 passed, 1 skipped in 1.00s
+1 failed, 17 passed in 1.44s

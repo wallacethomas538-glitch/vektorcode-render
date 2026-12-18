@@ -740,36 +740,14 @@ def _install_seccomp():
                       ctypes.byref(prog), 0, 0) == 0
 
 
-# Upper bound for the fallback fd sweep, captured by main() BEFORE the
-# jail hides /proc. /proc/sys/fs/nr_open is the ONLY authoritative
-# source: RLIMIT_NOFILE and SC_OPEN_MAX are not bounds, because a
-# process can open a high-numbered descriptor and then lower its limit,
-# leaving a live fd above the limit. None means no authoritative bound
-# could be established and closure must fail closed (exit 126, no exec).
-_FD_CLOSE_BOUND = None
-
-
-def _compute_fd_close_bound():
-    """The kernel's fd ceiling from /proc/sys/fs/nr_open, or None.
-
-    Authoritative by definition: the kernel never assigns a descriptor
-    >= nr_open, regardless of later RLIMIT_NOFILE/SC_OPEN_MAX changes.
-    Those two values are deliberately NOT used — a descriptor opened
-    under a higher limit can survive a subsequent lowering, so they
-    would underestimate what must be closed. An unreadable, missing or
-    unparseable nr_open returns None so the caller refuses to exec."""
-    try:
-        with open("/proc/sys/fs/nr_open") as fh:
-            nr_open = int(fh.read().strip())
-    except (OSError, ValueError):
-        return None
-    return nr_open if nr_open > 3 else None
-
-
-def _fd_close_bound():
-    if _FD_CLOSE_BOUND is not None:
-        return _FD_CLOSE_BOUND
-    return _compute_fd_close_bound()
+# F-2: there is deliberately NO numeric fd bound and NO bounded sweep.
+# nr_open and RLIMIT_NOFILE/SC_OPEN_MAX are CURRENT allocation ceilings,
+# not proof of the highest descriptor already open: a descriptor opened
+# under a higher ceiling survives a later lowering of that ceiling. A
+# sweep to the lower bound can therefore leave the descriptor open while
+# claiming complete closure. Only close_range and /proc/self/fd
+# enumeration are accepted as complete; if neither works, closure fails
+# and the command child exits 126 without exec.
 
 
 def _try_close_range(first, last):
@@ -798,8 +776,8 @@ def _try_close_range(first, last):
 def _close_segments(keep):
     """[first, last] ranges covering every fd not in keep.
 
-    The final segment ends at UINT_MAX: close_range caps it at the
-    kernel's nr_open, so no descriptor number escapes it."""
+    The final segment ends at UINT_MAX so close_range covers the whole
+    descriptor table itself — no numeric bound is substituted for it."""
     segments = []
     start = 0
     for fd in sorted(set(keep)):
@@ -816,52 +794,42 @@ def _close_inherited_fds(keep=(0, 1, 2)):
     The supervisor report pipe and the pre-chroot /proc descriptor
     must never reach the command: a brute-forced report fd lets a
     hostile command forge teardown evidence. Closure must therefore
-    be complete for descriptor numbers of any size — the previous
-    fallback (range(3, 1024) when /proc/self/fd was unavailable,
-    which is exactly the in-jail case) left a descriptor numbered
-    above 1023 open.
+    be complete for descriptor numbers of any size — the original
+    range(3, 1024) fallback left fds above 1023 open.
 
-    Mechanisms, in order, each complete on its own:
+    Only two COMPLETE mechanisms are accepted:
     1. close_range(3, UINT_MAX, 0) (segmented around keep) — the
        kernel closes every descriptor in range, any number.
-    2. /proc/self/fd enumeration, when /proc is reachable (outside
-       the jail) — closes exactly the descriptors that exist.
-    3. Bounded sweep os.closerange up to _fd_close_bound() — the
-       kernel's /proc/sys/fs/nr_open, captured before /proc is hidden.
-       It is the only authoritative ceiling: RLIMIT_NOFILE and
-       SC_OPEN_MAX may have been lowered after a high fd was opened.
-       If nr_open is unavailable the bound is None, closure is not
-       guaranteed and the caller refuses to exec (fail closed).
-    Returns True only when one complete mechanism succeeded. False
-    means closure cannot be guaranteed and the caller must refuse
-    to exec (fail closed)."""
+    2. /proc/self/fd enumeration — close exactly the descriptors
+       that currently exist.
+
+    A bounded numeric sweep is deliberately NOT used. nr_open and
+    RLIMIT_NOFILE/SC_OPEN_MAX are current allocation ceilings, not
+    proof of the highest descriptor already open: a descriptor opened
+    under a higher ceiling survives a later lowering, so a sweep to
+    the lower bound can leave it open while reporting success.
+
+    Returns True only when one complete mechanism succeeded. If
+    neither is available, return False and the caller refuses to
+    exec (exit 126, no exec)."""
     keep = tuple(keep)
     if all(_try_close_range(first, last)
            for first, last in _close_segments(keep)):
         return True
     # close_range unavailable/failed: any segment it did close is
-    # harmless; the fallbacks below re-close from scratch.
+    # harmless; the enumeration below re-closes from scratch.
     try:
         names = os.listdir("/proc/self/fd")
         fds = [int(n) for n in names if n.isdigit()]
-    except OSError:
-        fds = None
-    if fds is not None:
-        for fd in fds:
-            if fd in keep:
-                continue
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        return True
-    bound = _fd_close_bound()
-    if bound is None or bound <= 3:
-        return False
-    for first, last in _close_segments(keep):
-        if first >= bound:
+    except (OSError, ValueError):
+        return False  # fail closed: no complete mechanism available
+    for fd in fds:
+        if fd in keep:
             continue
-        os.closerange(first, min(last + 1, bound))
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     return True
 
 
@@ -878,11 +846,11 @@ def main(argv):
             sys.stderr.write(_JAIL_MARKER + "resource limits unavailable\n")
             return JAIL_FAILED_EXIT
         os.execvp(cmd[0], cmd)
-    # Capture the authoritative nr_open bound NOW, before the jail
-    # hides /proc (F-2). RLIMIT_NOFILE/SC_OPEN_MAX are not used: a
-    # high descriptor can outlive a later lowering of either limit.
-    global _FD_CLOSE_BOUND
-    _FD_CLOSE_BOUND = _compute_fd_close_bound()
+    # F-2: no numeric fd bound is captured here. nr_open/NOFILE are
+    # current ceilings, not proof of the highest open descriptor;
+    # sweeping to them could leave a high fd open and falsely report
+    # success. Closure uses close_range or /proc/self/fd only and
+    # fails closed (126, no exec) if neither complete mechanism works.
     resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
     resource.setrlimit(resource.RLIMIT_AS, (mem_bytes, mem_bytes))
     # Bound file writes and disable core dumps: a command cannot fill

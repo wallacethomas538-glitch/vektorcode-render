@@ -211,73 +211,75 @@ class TestFdClosureF2(unittest.TestCase):
         self._require_high_fd()
         self.assertEqual(self._child_sweep(lambda launcher: None), 0)
 
-    def test_high_fd_closed_when_proc_hidden_fallback_bound(self):
-        # The in-jail case: /proc deliberately hidden AND close_range
-        # forced unavailable, so only the bounded sweep can close
-        # fd 2048. The bound is /proc/sys/fs/nr_open (the only
-        # authoritative ceiling), never RLIMIT_NOFILE or SC_OPEN_MAX.
+    def test_lowered_nr_open_hidden_proc_no_close_range_fails_closed(self):
+        """A lowered nr_open is NOT proof the high fd is gone.
+
+        Open fd 2048 first, simulate nr_open lowered below it (1024),
+        hide /proc/self/fd and disable close_range. A numeric sweep to
+        1024 would leave fd 2048 open while claiming success. Closure
+        must return False and the launcher must exit 126 without exec,
+        so the descriptor cannot survive into the executed command.
+
+        The nr_open lowering is simulated in-process: mutating the
+        host-wide sysctl is deliberately avoided.
+        """
+        import builtins
+        import io
+        import resource
         self._require_high_fd()
-        from vektor_cloud import _sandbox_launcher as launcher
-        bound = launcher._compute_fd_close_bound()
-        if bound is None:
-            self.skipTest(
-                "/proc/sys/fs/nr_open unreadable here: authoritative "
-                "bound unavailable, sweep BLOCKED (fail-closed path is "
-                "covered by test_lowered_rlimit_with_hidden_nr_open...)")
-
-        def setup(launcher):
-            launcher._try_close_range = lambda first, last: False
-            real_listdir = os.listdir
-
-            def no_proc(path="."):
-                if path == "/proc/self/fd":
-                    raise OSError(2, "No such file or directory")
-                return real_listdir(path)
-
-            os.listdir = no_proc
-            launcher._FD_CLOSE_BOUND = bound
-            assert bound > self.HIGH_FD
-
-        self.assertEqual(self._child_sweep(setup), 0)
-
-    def test_closure_failure_is_reported_not_faked(self):
-        # No close_range, no /proc, no finite bound: the sweep must
-        # return False so the launcher child refuses to exec (126),
-        # never claim closure it cannot guarantee.
+        _soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard <= self.HIGH_FD:
+            self.skipTest("NOFILE hard=%s cannot hold fd %d"
+                          % (hard, self.HIGH_FD))
         from vektor_cloud import _sandbox_launcher as launcher
         r, w = os.pipe()
         pid = os.fork()
-        if pid == 0:
+        if pid == 0:  # child: isolated patches; parent unaffected
             try:
+                os.dup2(w, self.HIGH_FD)  # open BEFORE nr_open lowered
+                real_open = builtins.open
+
+                def lowered_nr_open(path, *args, **kwargs):
+                    if os.fspath(path) == "/proc/sys/fs/nr_open":
+                        return io.StringIO("1024\n")  # < fd 2048
+                    return real_open(path, *args, **kwargs)
+
+                builtins.open = lowered_nr_open
+                real_listdir = os.listdir
+
+                def no_proc_fd(path="."):
+                    if os.fspath(path) == "/proc/self/fd":
+                        raise OSError(2, "No such file or directory")
+                    return real_listdir(path)
+
+                os.listdir = no_proc_fd
                 launcher._try_close_range = lambda first, last: False
-                os.listdir = lambda path=".": (_ for _ in ()).throw(
-                    OSError(2, "No such file or directory"))
-                launcher._FD_CLOSE_BOUND = None
-                launcher._compute_fd_close_bound = lambda: None
-                os._exit(0 if launcher._close_inherited_fds() is False
-                         else 1)
+                # Exec canary: reaching exec must be detectable.
+                launcher.os.execvp = lambda *a, **kw: os._exit(99)
+                code = launcher.main(
+                    ["launcher", "10", str(512 * 1024 * 1024),
+                     str(-1), sys.executable, "-c", "pass"])
+                os._exit(code if code >= 0 else 128 - code)
             except BaseException:
-                os._exit(3)
+                os._exit(5)
         _pid, status = os.waitpid(pid, 0)
         os.close(r)
         os.close(w)
-        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
-        # Caller wiring: refusal to exec on closure failure.
+        # 126 = fail closed (no exec); 99 would mean exec was reached.
+        self.assertEqual(os.waitstatus_to_exitcode(status), 126)
         with open(launcher.__file__) as fh:
             source = fh.read()
-        self.assertIn("if not _close_inherited_fds():", source)
-        self.assertIn("os._exit(126)", source)
+        self.assertNotIn("_compute_fd_close_bound", source)
+        self.assertNotIn("_FD_CLOSE_BOUND", source)
+        self.assertNotIn("os.closerange", source)
 
-    def test_lowered_rlimit_with_hidden_nr_open_fails_closed(self):
-        """nr_open is the ONLY authoritative bound.
+    def test_lowered_rlimit_fails_closed_without_complete_mechanism(self):
+        """A fd opened under a high NOFILE survives a later lowering.
 
-        Open fd 2048, then lower RLIMIT_NOFILE to 1024 — a descriptor
-        can outlive that lowering, so NOFILE/SC_OPEN_MAX must not be
-        used as bounds. With nr_open hidden and the other complete
-        mechanisms forced unavailable, closure must return False
-        (never a false success) so the launcher exits 126, no exec.
+        With close_range and /proc/self/fd both unavailable, the lower
+        limit must NOT be treated as a bound that makes closure
+        complete; closure returns False, never a false success.
         """
-        import builtins
         import resource
         self._require_high_fd()
         _soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -291,34 +293,43 @@ class TestFdClosureF2(unittest.TestCase):
             try:
                 os.dup2(w, self.HIGH_FD)  # BEFORE lowering NOFILE
                 resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024))
-                # Force the bound path: no close_range, no /proc/self/fd.
                 launcher._try_close_range = lambda first, last: False
                 os.listdir = lambda path=".": (_ for _ in ()).throw(
                     OSError(2, "No such file or directory"))
-                real_open = builtins.open
-
-                def no_nr_open(path, *args, **kwargs):
-                    if os.fspath(path) == "/proc/sys/fs/nr_open":
-                        raise OSError(2, "No such file or directory")
-                    return real_open(path, *args, **kwargs)
-
-                builtins.open = no_nr_open
-                launcher._FD_CLOSE_BOUND = None
-                if launcher._compute_fd_close_bound() is not None:
-                    os._exit(3)  # rlimit/sysconf leaked into the bound
-                if resource.getrlimit(resource.RLIMIT_NOFILE) != (1024, 1024):
-                    os._exit(4)  # setup did not take effect
-                ok = launcher._close_inherited_fds()
-                if ok is not False:
-                    os._exit(1)  # false success claimed
-                os.fstat(self.HIGH_FD)  # high fd still open: no exec
-                os._exit(0)
+                os._exit(0 if launcher._close_inherited_fds() is False
+                         else 1)
             except BaseException:
-                os._exit(5)
+                os._exit(3)
         _pid, status = os.waitpid(pid, 0)
         os.close(r)
         os.close(w)
         self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+
+    def test_closure_failure_is_reported_not_faked(self):
+        # No close_range, no /proc, no finite bound: the sweep must
+        # return False so the launcher child refuses to exec (126),
+        # never claim closure it cannot guarantee.
+        from vektor_cloud import _sandbox_launcher as launcher
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                launcher._try_close_range = lambda first, last: False
+                os.listdir = lambda path=".": (_ for _ in ()).throw(
+                    OSError(2, "No such file or directory"))
+                os._exit(0 if launcher._close_inherited_fds() is False
+                         else 1)
+            except BaseException:
+                os._exit(3)
+        _pid, status = os.waitpid(pid, 0)
+        os.close(r)
+        os.close(w)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        # Caller wiring: refusal to exec on closure failure.
+        with open(launcher.__file__) as fh:
+            source = fh.read()
+        self.assertIn("if not _close_inherited_fds():", source)
+        self.assertIn("os._exit(126)", source)
 
     def test_launcher_end_to_end_high_fd_and_report_pipe(self):
         # Real launcher (no jail: jail is BLOCKED unprivileged here).
