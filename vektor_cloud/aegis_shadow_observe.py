@@ -68,6 +68,7 @@ class ShadowObserver:
         self._q: queue.Queue = queue.Queue(maxsize=queue_max)
         self.records: list[dict] = []
         self.dropped_incomplete = 0
+        self.supervisor_timeouts = 0
         self._lock = threading.Lock()
         self._worker = None
         if autostart:
@@ -169,7 +170,49 @@ class ShadowObserver:
             "observed_at": time.time(),
         }
         with self._lock:
+            if "timeout" in str(d_action.reason_code or ""):
+                self.supervisor_timeouts += 1
             self._append(record)
+
+    def summary(self, limit=50) -> dict:
+        """Read-only snapshot for the authenticated records endpoint.
+
+        Records are already hashed/redacted at observe time; this
+        only counts and copies them. Never mutates observer state.
+        """
+        try:
+            limit = max(1, min(int(limit), _RECORDS_MAX))
+        except (TypeError, ValueError):
+            limit = 50
+        with self._lock:
+            records = [dict(r) for r in self.records]
+            dropped = self.dropped_incomplete
+            timeouts = self.supervisor_timeouts
+        would = {"allow": 0, "reject": 0, "escalate": 0}
+        incomplete = 0
+        quarantine = 0
+        for rec in records:
+            if rec.get("complete"):
+                verdict = rec.get("aegis_would")
+                if verdict in would:
+                    would[verdict] += 1
+                if rec.get("quarantine_recommendation"):
+                    quarantine += 1
+            else:
+                incomplete += 1
+        return {
+            "enabled": True,
+            "queue_depth": self._q.qsize(),
+            "queue_max": self._q.maxsize,
+            "dropped": dropped,
+            "incomplete_count": incomplete,
+            "supervisor_timeouts": timeouts,
+            "records_total": len(records),
+            "records_max": _RECORDS_MAX,
+            "would": would,
+            "quarantine_recommendations": quarantine,
+            "recent_records": records[-limit:],
+        }
 
     def drain(self, timeout=5.0):
         """Test helper: wait for queue to empty (bounded)."""
@@ -191,6 +234,18 @@ def observer() -> ShadowObserver:
         if _OBSERVER is None:
             _OBSERVER = ShadowObserver()
         return _OBSERVER
+
+
+def shadow_summary(limit=50) -> dict:
+    """Summary for the records endpoint. Flag off: disabled status,
+    and no observer is created just to answer the read."""
+    if not enabled():
+        return {"enabled": False, "status": "disabled",
+                "queue_depth": 0, "dropped": 0, "incomplete_count": 0,
+                "supervisor_timeouts": 0, "records_total": 0,
+                "would": {"allow": 0, "reject": 0, "escalate": 0},
+                "quarantine_recommendations": 0, "recent_records": []}
+    return observer().summary(limit=limit)
 
 
 def observe_dispatch(kind, task, params, outcome, approver=None):

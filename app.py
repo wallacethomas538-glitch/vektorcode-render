@@ -2433,6 +2433,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/mcp/servers":
             if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
             self.send_json({"ok": True, "servers": store().mcp_server_list()}); return
+        if urlparse(self.path).path == "/api/aegis/shadow":
+            # Aegis shadow observation records — read-only, Wallace
+            # only. Records are hashed/redacted at observe time; this
+            # endpoint only counts and returns them. Flag off returns
+            # disabled status and creates no observer.
+            if not require_auth(self): self.send_json({"ok": False, "error": "Authentication required", "retryable": False}, 401); return
+            from vektor_cloud.aegis_shadow_observe import shadow_summary
+            query = parse_qs(urlparse(self.path).query)
+            self.send_json({"ok": True, "shadow": shadow_summary(
+                limit=query.get("limit", ["50"])[0])}); return
         if self.path == "/api/meta/login":
             # OAuth initiation mints a server-side state token, so only
             # an authenticated session may start it. Before this gate,
