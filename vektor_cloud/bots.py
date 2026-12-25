@@ -2699,7 +2699,7 @@ def _execute(task, bot, params, route, gate, *, approved, approver,
             "approver": approver if approved else None}
 
 
-def dispatch(task, *, bot_id=None, params=None,
+def _dispatch_impl(task, *, bot_id=None, params=None,
              store=None, memory=None, cascade=None, mcp_caller=None,
              receipt_sink=None, sandbox_root=None, antivirus=None,
              fetcher=None, resolver=None, use_cascade_classify=True):
@@ -2801,7 +2801,7 @@ def dispatch(task, *, bot_id=None, params=None,
                     fetcher=fetcher, resolver=resolver)
 
 
-def approve_staged(staged_id, approver, *, store=None, memory=None,
+def _approve_staged_impl(staged_id, approver, *, store=None, memory=None,
                    cascade=None, mcp_caller=None, receipt_sink=None,
                    sandbox_root=None, antivirus=None, fetcher=None,
                    resolver=None):
@@ -2952,3 +2952,31 @@ def roster():
                        else "ready"),
         })
     return {"ok": True, "count": len(bots), "bots": bots}
+
+
+# ---------------------------------------------------------------------------
+# Aegis SHADOW observation wrappers (Big Chat conditional GO, Dec 25 2026)
+# Observation only: production runs first and unchanged; shadow enqueue
+# is non-blocking, flag-gated OFF by default, and can never block,
+# modify, or delay a bot. See vektor_cloud/aegis_shadow_observe.py.
+# ---------------------------------------------------------------------------
+
+def dispatch(task, *, bot_id=None, params=None, **kwargs):
+    result = _dispatch_impl(task, bot_id=bot_id, params=params, **kwargs)
+    try:
+        from vektor_cloud.aegis_shadow_observe import observe_dispatch
+        observe_dispatch("dispatch", task, params, result)
+    except Exception:  # noqa: BLE001 - fail-open production
+        pass
+    return result
+
+
+def approve_staged(staged_id, approver, **kwargs):
+    result = _approve_staged_impl(staged_id, approver, **kwargs)
+    try:
+        from vektor_cloud.aegis_shadow_observe import observe_dispatch
+        observe_dispatch("approve_staged", staged_id, {}, result,
+                         approver=approver)
+    except Exception:  # noqa: BLE001 - fail-open production
+        pass
+    return result
